@@ -1,0 +1,76 @@
+name: IPA and AltStore source
+
+# Every push to main: tests and an IPA as a workflow artifact.
+# Tags (v*): a GitHub release with Tippwerk.ipa, then the AltStore/SideStore source on GitHub Pages
+# (https://<owner>.github.io/<repo>/apps.json). Free for public repositories.
+# One-time setup: Settings → Pages → Source: "GitHub Actions".
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Engine tests
+        run: scripts/fetch-deps.sh && swift test
+
+      - name: Build IPA
+        run: scripts/build-unsigned-ipa.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tippwerk-ipa
+          path: build/ipa/Tippwerk.ipa
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(unzip -p build/ipa/Tippwerk.ipa Payload/Tippwerk.app/Info.plist | plutil -extract CFBundleShortVersionString raw -)
+          [[ "v$version" == "$GITHUB_REF_NAME" ]] || { echo "Tag $GITHUB_REF_NAME does not match app version $version (MARKETING_VERSION in project.yml)"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" build/ipa/Tippwerk.ipa --generate-notes --title "Tippwerk $version"
+
+      - name: AltStore source
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/make-altstore-source.py "$GITHUB_REPOSITORY" build/pages
+
+      - uses: actions/upload-pages-artifact@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          path: build/pages
+
+  pages:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

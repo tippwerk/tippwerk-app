@@ -1,0 +1,23 @@
+.build/
+.swiftpm/
+*.xcodeproj
+DerivedData/
+build/
+xcuserdata/
+.DS_Store
+models/*.gguf
+models/*.dict
+models/open/
+models/futo-swipe/
+
+# Personal / local only
+Config/Local.xcconfig
+Config/Local.tippwerk.xcconfig
+Config/Local.klartyp.xcconfig
+docs/
+scripts/publish-ipa.sh
+vendor/
+vendor-bin/
+__pycache__/
+*.pyc
+runs/
