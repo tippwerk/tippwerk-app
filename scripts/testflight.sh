@@ -40,6 +40,20 @@ if ! xcodebuild -project "$NAME.xcodeproj" -scheme "$NAME" -configuration Releas
 fi
 grep -E "ARCHIVE SUCCEEDED" "$OUT/archive.log" || true
 
+BUNDLE_ID="${APP_BUNDLE_ID:-$(cat Config/Project.xcconfig Config/Local.xcconfig Config/Local.tippwerk.xcconfig 2>/dev/null | sed -n 's/^APP_BUNDLE_ID *= *//p' | tail -1 | tr -d ' ')}"
+APP_PROFILE="${APP_PROVISIONING_PROFILE:-$NAME AppStore}"
+EXT_PROFILE="${EXT_PROVISIONING_PROFILE:-$NAME Keyboard AppStore}"
+
+SIGNING_PLIST="  <key>signingStyle</key><string>automatic</string>"
+if [[ ${#AUTH_ARGS[@]} -gt 0 ]] && grep -q "<string>$APP_PROFILE</string>" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null; then
+  SIGNING_PLIST="  <key>signingStyle</key><string>manual</string>
+  <key>signingCertificate</key><string>Apple Distribution</string>
+  <key>provisioningProfiles</key><dict>
+    <key>$BUNDLE_ID</key><string>$APP_PROFILE</string>
+    <key>$BUNDLE_ID.keyboard</key><string>$EXT_PROFILE</string>
+  </dict>"
+fi
+
 cat > "$OUT/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -47,7 +61,7 @@ cat > "$OUT/ExportOptions.plist" <<PLIST
   <key>method</key><string>app-store-connect</string>
   <key>destination</key><string>upload</string>
   <key>teamID</key><string>$TEAM</string>
-  <key>signingStyle</key><string>automatic</string>
+$SIGNING_PLIST
   <key>manageAppVersionAndBuildNumber</key><false/>
 </dict></plist>
 PLIST
