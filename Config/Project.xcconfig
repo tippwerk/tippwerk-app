@@ -1,5 +1,5 @@
 // Shared build settings. Local signing overrides go in Config/Local.xcconfig (not in git).
 DEVELOPMENT_TEAM =
-APP_BUNDLE_ID = app.tippwerk
+APP_BUNDLE_ID = com.tippwerk.App
 #include? "Local.xcconfig"
 #include? "Local.tippwerk.xcconfig"
