@@ -8,8 +8,6 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ view: KeyboardView, didSelectMoreKey text: String)
     func keyboardViewDidDeleteRepeat(_ view: KeyboardView)
     func keyboardView(_ view: KeyboardView, moveCursorBy offset: Int)
-    /// Sub-character horizontal glide progress (-1…+1) for smooth continuous loupe scrolling.
-    func keyboardView(_ view: KeyboardView, didUpdateCursorGlide fraction: CGFloat)
     /// Trackpad vertical glide: move cursor up or down one line.
     func keyboardView(_ view: KeyboardView, moveCursorVertical up: Bool)
     /// Space-bar trackpad mode entered or exited (hides keys & fades out suggestion strip).
@@ -708,7 +706,6 @@ final class KeyboardView: UIView, UIInputViewAudioFeedback {
             delegate?.keyboardView(self, moveCursorBy: charSteps)
             Feedback.cursorTick(minInterval: 0.05)
         }
-        delegate?.keyboardView(self, didUpdateCursorGlide: state.cursorAccumX)
 
         // Only step vertically on a clearly deliberate vertical drag (>44 pt, strongly vertical).
         if abs(dy) > abs(dx) * 2.0 {
@@ -765,7 +762,6 @@ final class KeyboardView: UIView, UIInputViewAudioFeedback {
                         self.delegate?.keyboardView(self, moveCursorBy: step)
                         Feedback.cursorTick(minInterval: 0.065)
                     }
-                    self.delegate?.keyboardView(self, didUpdateCursorGlide: state.edgeScrollAccum)
                 }
             }
         } else {

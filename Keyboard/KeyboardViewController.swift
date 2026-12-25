@@ -661,7 +661,6 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         if isDraggingCursor {
             // Many apps (Notes, Messages, Safari) fire textDidChange on every adjustTextPosition;
             // skip trait/suggestion/LM work until the finger lifts so trackpad gliding stays 120 Hz.
-            // Do NOT overwrite the optimistic loupe buffer mid-drag (stale XPC replies cause jumps).
             if document.contextBefore != expectedContextBefore {
                 document.reset()
                 logic.deferringSuggestions { logic.onExternalChange(in: document) }
@@ -694,11 +693,6 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
 
     /// Space-bar cursor drag in progress (see keyboardViewDidEndRepeatOrDrag).
     private var isDraggingCursor = false
-    /// Optimistic local mirror of the text around the caret during trackpad gliding so the loupe
-    /// updates at 120 Hz with 0 XPC calls per step and never jumps backwards on delayed XPC replies.
-    private var loupeBefore = ""
-    private var loupeAfter = ""
-    private var loupeResyncWork: DispatchWorkItem?
 
     // MARK: - Setup
 
@@ -2675,83 +2669,27 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         logic.endDeleteSwipe(in: document)
     }
 
-    private func syncCursorLoupeFromProxy(animated: Bool = false) {
-        loupeBefore = textDocumentProxy.documentContextBeforeInput ?? ""
-        loupeAfter = textDocumentProxy.documentContextAfterInput ?? ""
-        strip.updateCursorPreview(before: loupeBefore, after: loupeAfter, fraction: 0, animated: animated)
-    }
-
-    /// Reconciles the local loupe buffer with the host app only after gliding pauses briefly
-    /// (e.g., if the user scrolled past the initial paragraph slice or across a vertical line).
-    private func scheduleCursorLoupeResync(delay: TimeInterval = 0.16, animated: Bool = false) {
-        loupeResyncWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isDraggingCursor else { return }
-            self.syncCursorLoupeFromProxy(animated: animated)
-        }
-        loupeResyncWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
     func keyboardView(_ view: KeyboardView, didChangeCursorMode active: Bool) {
         guard panel != .emojiSearch else { return }
         isDraggingCursor = active
-        loupeResyncWork?.cancel()
-        loupeResyncWork = nil
-        if active { syncCursorLoupeFromProxy(animated: false) }
         strip.setCursorMode(active, animated: true)
     }
 
     func keyboardView(_ view: KeyboardView, moveCursorBy offset: Int) {
         guard panel != .emojiSearch, offset != 0 else { return }
         isDraggingCursor = true
-        // Shift characters optimistically in the local mirror (0 XPC calls, exact UTF-16 step for emojis).
-        var utf16Step = 0
-        var crossedWordBoundary = false
-        if offset < 0 {
-            var remaining = -offset
-            while remaining > 0, let ch = loupeBefore.popLast() {
-                if ch.isWhitespace { crossedWordBoundary = true }
-                loupeAfter.insert(ch, at: loupeAfter.startIndex)
-                utf16Step -= ch.utf16.count
-                remaining -= 1
-            }
-            if remaining > 0 { utf16Step -= remaining }
-        } else {
-            var remaining = offset
-            while remaining > 0, !loupeAfter.isEmpty {
-                let ch = loupeAfter.removeFirst()
-                if ch.isWhitespace { crossedWordBoundary = true }
-                loupeBefore.append(ch)
-                utf16Step += ch.utf16.count
-                remaining -= 1
-            }
-            if remaining > 0 { utf16Step += remaining }
-        }
-        textDocumentProxy.adjustTextPosition(byCharacterOffset: utf16Step)
-        if crossedWordBoundary { Feedback.haptic(intensity: 0.42) }
-        strip.updateCursorPreview(before: loupeBefore, after: loupeAfter, fraction: 0, animated: false)
-        // Only resync from proxy once movement settles (or quickly if we ran out of local buffer).
-        let nearEdge = (offset < 0 && loupeBefore.count < 8) || (offset > 0 && loupeAfter.count < 8)
-        scheduleCursorLoupeResync(delay: nearEdge ? 0.06 : 0.18, animated: false)
-    }
-
-    func keyboardView(_ view: KeyboardView, didUpdateCursorGlide fraction: CGFloat) {
-        guard panel != .emojiSearch, isDraggingCursor else { return }
-        strip.updateCursorGlideFraction(fraction)
+        textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        // selectionDidChange will report an external change -> composer resets.
     }
 
     func keyboardView(_ view: KeyboardView, moveCursorVertical up: Bool) {
         guard panel != .emojiSearch else { return }
         isDraggingCursor = true
         textEdit(up ? .up : .down)
-        scheduleCursorLoupeResync(delay: 0.055, animated: true)
     }
 
     func keyboardViewDidEndRepeatOrDrag(_ view: KeyboardView) {
         isDraggingCursor = false
-        loupeResyncWork?.cancel()
-        loupeResyncWork = nil
         applyTraits()
         logic.flushSuggestions(in: document)
     }
