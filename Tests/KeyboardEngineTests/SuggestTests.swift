@@ -317,4 +317,32 @@ final class SuggestTests: XCTestCase {
         }
         XCTAssertEqual(check("homeoffice").autoCorrection, "Homeoffice")
     }
+
+    func testRecognizedWholeWordFlag() {
+        let p = placed(Layouts.german(showGlobe: false))
+        let s = Suggester(primary: TestDicts.de)
+        func check(_ w: String) -> SuggestedWords {
+            s.suggest(composer: compose(w, on: p), prevWords: [.beginningOfSentence],
+                      keyboard: p.makeGeometry(scale: scale), autoCorrectEnabled: true)
+        }
+        // Single letter in German is kept in center slot, but not highlighted as a recognized whole word.
+        let single = check("H")
+        XCTAssertTrue(single.isTypedWordValid)
+        XCTAssertFalse(single.isTypedWordRecognized)
+
+        // Incomplete prefix is not recognized yet.
+        let prefix = check("Kaffe")
+        XCTAssertFalse(prefix.isTypedWordRecognized)
+
+        // Complete valid word is recognized and eligible for center highlight.
+        let full = check("Hallo")
+        XCTAssertTrue(full.isTypedWordValid)
+        XCTAssertTrue(full.isTypedWordRecognized)
+        XCTAssertFalse(full.willAutoCorrect)
+
+        // Typo auto-corrects instead of marking the typed word recognized.
+        let typo = check("Hallp")
+        XCTAssertFalse(typo.isTypedWordRecognized)
+        XCTAssertTrue(typo.willAutoCorrect)
+    }
 }

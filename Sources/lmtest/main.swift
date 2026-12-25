@@ -56,7 +56,8 @@ if args.first == "--typo-eval" || args.first == "--log-eval", args.count >= 2 {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let dict = opt("--dict") ?? root.appendingPathComponent("vendor/aosp-latinime/java/res/raw/main_de.dict").path
     if let m = opt("--mode") {
-        guard let mode = AutoCorrectMode(rawValue: m) else { fputs("unknown --mode \(m)\n", stderr); exit(1) }
+        let mapped = m == "veryAggressive" ? "aggressive" : m
+        guard let mode = AutoCorrectMode(rawValue: mapped) else { fputs("unknown --mode \(m)\n", stderr); exit(1) }
         correctionMode = mode
     }
     supplementPath = opt("--supplement")

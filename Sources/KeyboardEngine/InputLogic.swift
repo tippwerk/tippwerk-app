@@ -123,6 +123,13 @@ public final class InputLogic {
     private var lastAutoCorrection: LastCommit?
     /// Words the user explicitly reverted; never auto-correct them again this session.
     private var rejectedWords = Set<String>()
+    /// Count of how many times the user rejected/undid an auto-correction for a given typed word
+    /// (lowercased). On the 1st undo it is protected for the session; on the 2nd it is persisted.
+    private var revertedCorrectionCounts: [String: Int] = [:]
+    /// Optional on-device per-key touch offset calibrator (learns thumb bias from clean words).
+    public var touchCalibrator: TouchOffsetCalibrator?
+    /// Current keyboard orientation bucket for `touchCalibrator` ("portrait" / "landscape").
+    public var touchOrientation = "portrait"
     /// Like iOS: backspace right after an auto-correction only removes the space (or other
     /// separator) and picks the corrected word up again; what was typed is offered first in the
     /// strip, and tapping it undoes the correction. Undoing on backspace itself taught typos like
@@ -354,6 +361,23 @@ public final class InputLogic {
 
     public func onDelete(in doc: TextDocument) {
         if held({ [unowned self] in self.onDelete(in: doc) }) { return }
+        // Negative-feedback learning: if the user already pressed Backspace once to undo the space
+        // after an auto-correction (`undoOffer` is active) and now presses Backspace again to
+        // manually erase the unwanted correction, unlearn the rejected correction right away.
+        // After 2 manual rejections of the same word (tapping the strip learns on the 1st),
+        // protect and persist the user's original typed word automatically.
+        if let o = undoOffer, composer.isComposing, composer.typedWord == o.committed {
+            unlearnLast(ifTextIs: o.committed)
+            let lower = o.typed.lowercased()
+            let count = (revertedCorrectionCounts[lower] ?? 0) + 1
+            revertedCorrectionCounts[lower] = count
+            if count >= 2 {
+                rejectedWords.insert(o.typed)
+                let before = doc.contextBefore ?? ""
+                let prev = Self.previousWords(contextBefore: before, composing: o.committed)
+                learn(o.typed, prev: prev, wasAutoCapitalized: false, forceValid: true)
+            }
+        }
         endUndoOffer()
         recorder?.delete()
         lastSpaceTime = nil
@@ -504,6 +528,7 @@ public final class InputLogic {
         doc.insertText(word)
         hasAutoSpace = false
         learn(word, prev: prev, wasAutoCapitalized: shift == .automatic, forceValid: false)
+        recordSessionWord(word)
         swiped = (word, Array(candidates.dropFirst()))
         if shift != .locked { shift = .off }
         afterInput(doc)
@@ -686,8 +711,11 @@ public final class InputLogic {
         if !composer.isResumed {
             let prev = Self.previousWords(contextBefore: doc.contextBefore ?? "", composing: composer.typedWord)
             // Picking exactly what was typed (shown in quotes when unknown) = "this is a word".
+            let pickedTyped = composer.isComposing && word == composer.typedWord
+            if pickedTyped { rejectedWords.insert(word) }
             learn(word, prev: prev, wasAutoCapitalized: composer.wasAutoCapitalized,
-                  forceValid: composer.isComposing && word == composer.typedWord)
+                  forceValid: pickedTyped)
+            recordSessionWord(word)
         }
         if composer.isComposing {
             for _ in 0..<composer.typedWord.count { doc.deleteBackward() }
@@ -766,7 +794,7 @@ public final class InputLogic {
             } else {
                 swiped = (s.word, remaining)
                 var updated = SuggestedWords(typedWord: s.word, candidates: remaining, isTypedWordValid: true,
-                                             willAutoCorrect: false, isPrediction: false)
+                                             isTypedWordRecognized: true, willAutoCorrect: false, isPrediction: false)
                 updated.emoji = emojiShortcut.flatMap { $0(s.word.lowercased()) }
                 updated.isGestureResult = true
                 show(updated)
@@ -782,6 +810,7 @@ public final class InputLogic {
         if oldHead?.lowercased() == lower { immediate.willAutoCorrect = false }
         if immediate.typedWord.lowercased() == lower {
             immediate.isTypedWordValid = false
+            immediate.isTypedWordRecognized = false
             if !composer.isComposing {
                 immediate.typedWord = ""
             }
@@ -858,9 +887,21 @@ public final class InputLogic {
                          context: contextBefore.hasSuffix(typed) ? String(contextBefore.dropLast(typed.count)) : contextBefore,
                          candidates: (shown ?? suggestions).candidates)
         if !composer.isResumed {
+            if committed == typed, let keyboard,
+               (shown?.isTypedWordRecognized ?? suggestions.isTypedWordRecognized) {
+                touchCalibrator?.record(composer: composer, geometry: keyboard, orientation: touchOrientation)
+            }
             learn(committed, prev: prev, wasAutoCapitalized: composer.wasAutoCapitalized, forceValid: false)
+            recordSessionWord(committed)
         }
         composer.reset()
+    }
+
+    private func recordSessionWord(_ word: String) {
+        guard learningEnabled, traits.autocorrect, !traits.isLiteralField else { return }
+        engine.async { [suggester] in
+            suggester.recordRecentWord(word)
+        }
     }
 
     /// Port of DictionaryFacilitatorImpl.addWordToUserHistory: auto-capitalised words are learned
@@ -1014,7 +1055,7 @@ public final class InputLogic {
         if wordStyle != nil { show(.empty); return }
         if let s = swiped {
             var words = SuggestedWords(typedWord: s.word, candidates: s.alternatives, isTypedWordValid: true,
-                                       willAutoCorrect: false, isPrediction: false)
+                                       isTypedWordRecognized: true, willAutoCorrect: false, isPrediction: false)
             words.emoji = emojiShortcut.flatMap { $0(s.word.lowercased()) }
             words.isGestureResult = true
             show(words)

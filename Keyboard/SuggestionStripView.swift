@@ -384,7 +384,7 @@ final class SuggestionStripView: UIView {
             if let w = rest.popFirst() { slots[2] = (w, w, false) }
         } else if !typed.isEmpty {
             if s.isTypedWordValid {
-                slots[1] = (typed, typed, false)
+                slots[1] = (typed, typed, s.isTypedWordRecognized)
                 if let w = rest.popFirst() { slots[0] = (w, w, false) }
                 if let w = rest.popFirst() { slots[2] = (w, w, false) }
             } else {

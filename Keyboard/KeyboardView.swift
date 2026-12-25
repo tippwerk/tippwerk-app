@@ -72,6 +72,8 @@ final class KeyboardView: UIView, UIInputViewAudioFeedback {
     var spaceLabel = "Deutsch" { didSet { if spaceLabel != oldValue { setNeedsDisplay() } } }
     /// Dictionary key boosting: next-letter weights (0…1) that widen likely letters' touch areas.
     var keyBoost: [String: Double] = [:]
+    var touchCalibrator: TouchOffsetCalibrator?
+    private var touchOrientation: String { bounds.width > bounds.height ? "landscape" : "portrait" }
     var returnSymbol = "return" { didSet { if returnSymbol != oldValue { setNeedsDisplay() } } }
     /// VoiceOver name of the return key (its type: "Send", "Search", …).
     var returnKeyTitle = String(localized: "Return")
@@ -431,9 +433,16 @@ final class KeyboardView: UIView, UIInputViewAudioFeedback {
         self.touches.values.forEach { $0.hidePreview() }
         for t in touches {
             let p = t.location(in: self)
+            let calibrated: CGPoint
+            if let cal = touchCalibrator {
+                let adj = cal.adjust(x: Double(p.x), y: Double(p.y), on: placed, orientation: touchOrientation)
+                calibrated = CGPoint(x: adj.x, y: adj.y)
+            } else {
+                calibrated = p
+            }
             let reach = keyBoost.isEmpty ? 0 : (placed.unitWidth) * 0.18
-            guard let key = placed.key(at: Double(p.x), Double(p.y), boost: keyBoost, reach: reach) else { continue }
-            let state = TouchState(key: key, down: p)
+            guard let key = placed.key(at: Double(calibrated.x), Double(calibrated.y), boost: keyBoost, reach: reach) else { continue }
+            let state = TouchState(key: key, down: calibrated)
             state.downTime = t.timestamp
             state.afterFastTyping = t.timestamp - lastLetterTime < 0.35
             state.path = [(p, t.timestamp)]

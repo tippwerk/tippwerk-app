@@ -109,6 +109,8 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     /// extension's own container; see `userHistoryBase`).
     private var userHistories: [Language: LatinDictionary] = [:]
     private var loadingUserHistories = Set<Language>()
+    /// On-device adaptive per-key thumb offset calibration.
+    private let touchCalibrator = TouchOffsetCalibrator()
     /// Engine-queue-only lazy OS spell checker (keeps ProofReader XPC completely off the main thread).
     private let engineSpellChecker = EngineSpellChecker()
     /// Only the current language's transformer LM is kept (~25 MB each).
@@ -468,6 +470,11 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         keysHeightConstraint = kh
 
         keyboardView.delegate = self
+        if let calData = KeyboardSettings.defaults.data(forKey: KeyboardSettings.Key.touchOffsets.rawValue) {
+            touchCalibrator.load(from: calData)
+        }
+        keyboardView.touchCalibrator = touchCalibrator
+        logic.touchCalibrator = touchCalibrator
         keyboardView.languageNames = enabledLanguages.map(\.displayName)
         strip.onPick = { [weak self] word in
             guard let self else { return }
@@ -776,9 +783,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         typealias K = KeyboardSettings.Key
         logic.autoCorrectEnabled = KeyboardSettings.bool(.autoCorrect)
         let mode: AutoCorrectMode = switch KeyboardSettings.autoCorrectStrength {
-        case "aggressive": .aggressive
-        case "veryAggressive": .veryAggressive
-        default: .modest
+        case "modest": .modest
+        case "aggressive", "veryAggressive": .aggressive
+        default: .normal
         }
         let threshold = (KeyboardSettings.defaults.object(forKey: K.autoCorrectThreshold.rawValue) as? Double).map(Float.init)
         let lmStrength = Float(KeyboardSettings.defaults.object(forKey: K.lmStrength.rawValue) as? Double ?? 1)
@@ -930,7 +937,12 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
             try? FileManager.default.removeItem(at: base)
         }
         openUserHistories()
-        withEngine { suggester.userHistory = userHistories[language] }
+        touchCalibrator.reset()
+        KeyboardSettings.defaults.removeObject(forKey: KeyboardSettings.Key.touchOffsets.rawValue)
+        withEngine {
+            suggester.userHistory = userHistories[language]
+            suggester.clearRecentWords()
+        }
         log.info("learned words forgotten")
     }
 
@@ -1008,6 +1020,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         learnedWordsSaveTimer?.invalidate()
         learnedWordsSaveTimer = nil
         firstUnsavedLearn = nil
+        if let data = touchCalibrator.encode() {
+            KeyboardSettings.defaults.set(data, forKey: KeyboardSettings.Key.touchOffsets.rawValue)
+        }
         logic.saveLearnedWords(wait: wait)
     }
 
@@ -1735,6 +1750,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
             suggester.personalWords = personalWords
             suggester.shortcuts = shortcuts
             suggester.userHistory = curUserHistory
+            suggester.clearRecentWords()
             suggester.primary = curPrimary
             suggester.supplement = curSupplement
             suggester.supplementSwipeURL = swipeExtraURL
@@ -2169,6 +2185,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         // While a resize handle is dragged, the native geometry is built once at the end.
         if page == .letters && numberPad == nil && !isDraggingSize {
             logic.keyboard = placed.makeGeometry(scale: Double(UIScreen.main.scale))
+            logic.touchOrientation = width > keysHeight * 2.2 ? "landscape" : "portrait"
             scheduleGesturePrewarm()
         }
     }

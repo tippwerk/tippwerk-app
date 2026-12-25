@@ -4,20 +4,61 @@ import Foundation
 /// words get a slightly larger touch area, so a tap on the border between two keys goes to the
 /// one that makes a word.
 extension SuggestedWords {
-    /// Next-letter weights (0…1, best = 1) from the candidates that extend the typed word;
-    /// at a word start, the first letters of the predicted words.
+    /// Next-letter weights (0…1, best = 1) from the candidates that extend the typed word
+    /// (plus contextual LM completions weighted higher, and 1-edit prefix fallback when a typo
+    /// already occurred); at a word start, the first letters of the predicted words.
     public func nextLetterWeights() -> [String: Double] {
         guard !isGestureResult else { return [:] }
         let typed = isPrediction ? "" : typedWord.lowercased()
+        let typedChars = Array(typed)
         var weights: [String: Double] = [:]
+
+        // Context-aware LM completions get a strong boost so the keys that fit the current
+        // sentence become gently more magnetic than out-of-context dictionary words.
+        for (rank, word) in lmCompletionWords.prefix(4).enumerated() {
+            let w = word.lowercased()
+            let wChars = Array(w)
+            guard wChars.count > typedChars.count else { continue }
+            if typedChars.isEmpty || w.hasPrefix(typed) {
+                weights[String(wChars[typedChars.count]), default: 0] += 2.0 / Double(rank + 1)
+            } else if typedChars.count >= 2 && Self.prefixWithinOneEdit(typedChars, wChars) {
+                weights[String(wChars[typedChars.count]), default: 0] += 1.0 / Double(rank + 1)
+            }
+        }
+
         for (rank, word) in candidates.prefix(12).enumerated() {
             let w = word.lowercased()
-            guard w.count > typed.count, w.hasPrefix(typed) else { continue }
-            let next = String(w[w.index(w.startIndex, offsetBy: typed.count)])
-            weights[next, default: 0] += 1 / Double(rank + 1)
+            let wChars = Array(w)
+            guard wChars.count > typedChars.count else { continue }
+            if w.hasPrefix(typed) {
+                weights[String(wChars[typedChars.count]), default: 0] += 1.0 / Double(rank + 1)
+            } else if rank < 3 && typedChars.count >= 2 && Self.prefixWithinOneEdit(typedChars, wChars) {
+                weights[String(wChars[typedChars.count]), default: 0] += 0.5 / Double(rank + 1)
+            }
         }
         guard let top = weights.values.max(), top > 0 else { return [:] }
         return weights.mapValues { $0 / top }
+    }
+
+    /// True if `typed` matches the prefix of `candidate` with at most 1 substitution or transposition.
+    private static func prefixWithinOneEdit(_ typed: [Character], _ candidate: [Character]) -> Bool {
+        let n = typed.count
+        guard candidate.count > n else { return false }
+        var diffs = 0
+        var i = 0
+        while i < n {
+            if typed[i] != candidate[i] {
+                if i + 1 < n && typed[i] == candidate[i + 1] && typed[i + 1] == candidate[i] {
+                    diffs += 1
+                    i += 2
+                    continue
+                }
+                diffs += 1
+                if diffs > 1 { return false }
+            }
+            i += 1
+        }
+        return diffs <= 1
     }
 }
 

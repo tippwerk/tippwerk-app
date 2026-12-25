@@ -53,8 +53,8 @@ func runTypoEval(tsvPath: String, lmPath: String?, dictPath: String, limit: Int,
 /// Set from `--secondary` (repeatable): extra dictionaries like the multilingual bucket's.
 var secondaryDictionaries: [String] = []
 var supplementPath: String?
-/// Set from `--mode` (modest / aggressive / veryAggressive): the keyboard's correction strength.
-var correctionMode: AutoCorrectMode = .modest
+/// Set from `--mode` (modest / normal / aggressive): the keyboard's correction strength.
+var correctionMode: AutoCorrectMode = .normal
 
 func makeSuggester(lmPath: String?, dictPath: String) -> (Suggester, TransformerLM?) {
     guard let dict = LatinDictionary(path: dictPath, locale: "de") else {

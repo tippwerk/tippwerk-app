@@ -473,7 +473,7 @@ struct MoreKeySourcesPage: View {
 
 struct TypingPage: View {
     @AppStorage(K.autoCorrect.rawValue, store: store) private var autoCorrect = true
-    @AppStorage(K.autoCorrectStrength.rawValue, store: store) private var strength = "modest"
+    @AppStorage(K.autoCorrectStrength.rawValue, store: store) private var strength = "normal"
     @AppStorage(K.transformerLM.rawValue, store: store) private var transformerLM = true
     @AppStorage(K.predictions.rawValue, store: store) private var predictions = true
     @AppStorage(K.autoCapitalize.rawValue, store: store) private var autoCapitalize = true
@@ -495,8 +495,11 @@ struct TypingPage: View {
                 if autoCorrect {
                     Picker("Strength", selection: $strength) {
                         Text("Modest").tag("modest")
+                        Text("Normal").tag("normal")
                         Text("Aggressive").tag("aggressive")
-                        Text("Very aggressive").tag("veryAggressive")
+                    }
+                    .onAppear {
+                        if strength == "veryAggressive" { strength = "aggressive" }
                     }
                 }
                 Toggle("Next-word prediction", isOn: $predictions)
@@ -557,6 +560,7 @@ struct TypingPage: View {
                                         isPresented: $confirmForget, titleVisibility: .visible) {
                         Button("Delete", role: .destructive) {
                             store.set(Date().timeIntervalSince1970, forKey: K.forgetLearnedWordsAt.rawValue)
+                            store.removeObject(forKey: K.touchOffsets.rawValue)
                             LearnedWords.clearPendingForgets()
                             forgotten = true
                         }

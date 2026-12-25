@@ -56,6 +56,9 @@ public struct SuggestedWords: Equatable {
     /// Candidates, best first, typed word NOT included.
     public var candidates: [String]
     public var isTypedWordValid: Bool
+    /// True when the typed word itself was recognized in the active dictionaries (not just kept
+    /// because it's too short or ineligible for auto-correction).
+    public var isTypedWordRecognized: Bool = false
     public var willAutoCorrect: Bool
     public var isPrediction: Bool
     /// Emoji suggestion for the typed (or just finished) word.
@@ -64,6 +67,8 @@ public struct SuggestedWords: Equatable {
     public var isGestureResult = false
     /// Text the last delete swipe removed, offered for putting it back.
     public var restorable: String? = nil
+    /// Context-aware LM completions for the current word (used to boost likely next keys).
+    public var lmCompletionWords: [String] = []
 
     public var autoCorrection: String? { willAutoCorrect ? candidates.first : nil }
 
@@ -71,15 +76,92 @@ public struct SuggestedWords: Equatable {
                                              willAutoCorrect: false, isPrediction: false)
 }
 
-/// Autocorrect aggressiveness, values from config-auto-correction-thresholds.xml.
+/// Autocorrect strength profiles, controlling both dictionary and contextual LM thresholds.
 public enum AutoCorrectMode: String, CaseIterable, Codable {
-    case off, modest, aggressive, veryAggressive
+    case off, modest, normal, aggressive
+
     var threshold: Float {
         switch self {
         case .off: return .greatestFiniteMagnitude
         case .modest: return 0.185
+        case .normal: return 0.185
         case .aggressive: return 0.067
-        case .veryAggressive: return -.infinity
+        }
+    }
+
+    func modelFixThreshold(base: Float) -> Float {
+        switch self {
+        case .off: return 2.0
+        case .modest: return max(base, 0.45)
+        case .normal: return base
+        case .aggressive: return min(base, 0.18)
+        }
+    }
+
+    func modelKeepThreshold(base: Float) -> Float {
+        switch self {
+        case .off: return 0.0
+        case .modest: return min(base, 0.30)
+        case .normal: return base
+        case .aggressive: return max(base, 0.60)
+        }
+    }
+
+    func agreementMinProbability(base: Float) -> Float {
+        switch self {
+        case .off: return 2.0
+        case .modest: return max(base, 0.12)
+        case .normal: return base
+        case .aggressive: return min(base, 0.02)
+        }
+    }
+
+    /// Modest never auto-replaces a valid word with another word (still offers it as a suggestion).
+    var allowsRealWordAutoFix: Bool {
+        switch self {
+        case .off, .modest: return false
+        case .normal, .aggressive: return true
+        }
+    }
+
+    func realWordFixThreshold(base: Float) -> Float {
+        switch self {
+        case .off, .modest: return 2.0
+        case .normal: return base
+        case .aggressive: return min(base, 0.65)
+        }
+    }
+
+    func realWordFixThresholdAtTextStart(base: Float) -> Float {
+        switch self {
+        case .off, .modest: return 2.0
+        case .normal: return base
+        case .aggressive: return min(base, 0.80)
+        }
+    }
+
+    func realWordTypedMax(base: Float) -> Float {
+        switch self {
+        case .off, .modest: return -1.0
+        case .normal: return base
+        case .aggressive: return max(base, 0.18)
+        }
+    }
+
+    var contextConfusableMargin: Float {
+        switch self {
+        case .off, .modest: return .infinity
+        case .normal: return 1.8
+        case .aggressive: return 1.3
+        }
+    }
+
+    var contextCapMargin: Float {
+        switch self {
+        case .off: return .infinity
+        case .modest: return 1.5
+        case .normal: return 1.5
+        case .aggressive: return 1.1
         }
     }
 }
@@ -134,7 +216,7 @@ public final class Suggester {
     /// Learned words and word sequences for the primary language (AOSP UserHistoryDictionary).
     /// Its words count as valid and it provides next-word predictions.
     public var userHistory: LatinDictionary?
-    public var mode: AutoCorrectMode = .modest
+    public var mode: AutoCorrectMode = .normal
     /// False in fields that don't capitalise (search fields, no auto-capitalisation): words typed
     /// in lower case stay lower case, nouns and names included ("stuck", "techniker").
     public var capitalizesNouns = true
@@ -155,6 +237,30 @@ public final class Suggester {
     }
     private var personalLower: Set<String> = []
     private var personalSwipeWords: [(word: String, freq: UInt8)] = []
+    /// Session-recent words (newest first, up to 40 unique): boosts topic/name words in
+    /// suggestions, protects them from correction, and makes them immediately swipeable.
+    private var recentWords: [String] = []
+    private var recentWordsLower: Set<String> = []
+    private static let maxRecentWords = 40
+
+    public func recordRecentWord(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: CharacterSet(charactersIn: "'’"))
+        guard trimmed.count >= 2, !trimmed.contains(" "),
+              trimmed.contains(where: { $0.isLetter }), !trimmed.contains(where: { $0.isNumber }) else { return }
+        let lower = trimmed.lowercased()
+        guard !blacklist.contains(lower) else { return }
+        recentWords.removeAll { $0.lowercased() == lower }
+        recentWords.insert(trimmed, at: 0)
+        if recentWords.count > Self.maxRecentWords {
+            recentWords.removeLast(recentWords.count - Self.maxRecentWords)
+        }
+        recentWordsLower = Set(recentWords.map { $0.lowercased() })
+    }
+
+    public func clearRecentWords() {
+        recentWords.removeAll()
+        recentWordsLower.removeAll()
+    }
     /// Personal dictionary shortcuts: typed shortcut (lower-cased) -> phrase.
     public var shortcuts: [String: String] = [:]
     /// Transformer LM for the primary language: re-ranks correction candidates by context and
@@ -210,6 +316,14 @@ public final class Suggester {
     private func isValidInSupplement(_ word: String) -> Bool {
         let p = supplementProbability(of: word)
         return p >= Self.supplementMinProb(forLength: word.count)
+    }
+
+    /// True if `word` (length >= 5) exists at all in the extended dictionary — even at low corpus
+    /// frequency — so real rare words like "unbetreut" or "eingipsen" aren't space-split or
+    /// mangled into a distant word.
+    private func isKnownInSupplementRaw(_ word: String) -> Bool {
+        guard word.count >= 5, let supplement else { return false }
+        return supplement.isValidWord(word) || supplement.isValidWord(word.lowercased())
     }
 
     /// True if `word` is a reliable entry in a secondary-language dictionary (filters out obscure
@@ -410,7 +524,14 @@ public final class Suggester {
     /// reusing a single CoreML forward pass across all dictionaries.
     private func neuralGestureScored(neural: NeuralSwipeDecoder, encoded: NeuralSwipeDecoder.EncodedSwipe,
                                      primary: LatinDictionary, secondaryActive: Bool) -> [RawSuggestion] {
-        let extraCombined = personalSwipeWords.isEmpty ? supplementSwipeWords : (supplementSwipeWords + personalSwipeWords)
+        var extraCombined = supplementSwipeWords
+        if !personalSwipeWords.isEmpty { extraCombined += personalSwipeWords }
+        if !recentWords.isEmpty {
+            let existing = Set(extraCombined.map { $0.word.lowercased() })
+            for w in recentWords where !existing.contains(w.lowercased()) {
+                extraCombined.append((word: w, freq: UInt8(190)))
+            }
+        }
         let supCheck: ((String) -> Bool)? = supplement.map { sup in { sup.isValidWord($0) } }
         var primaryRaw = neural.decode(encoded: encoded, dict: primary, weightForLocale: 1.0,
                                        extraWords: extraCombined,
@@ -861,7 +982,7 @@ public final class Suggester {
         let isTypedBlacklisted = !consideredLower.isEmpty && blacklist.contains(consideredLower)
         let isTypedRareShortNoise = isRareShortPrimaryNoise(considered, primary: primary)
         let typedInBasePrimary = !isTypedBlacklisted && !isTypedRareShortNoise && !deUnambiguousNoun && (primary.isValidWord(considered) || primary.isValidWord(consideredLower)
-            || personalLower.contains(consideredLower) || isValidInExtras(considered)
+            || personalLower.contains(consideredLower) || recentWordsLower.contains(consideredLower) || isValidInExtras(considered)
             || userHistory?.isValidWord(considered) == true || userHistory?.isValidWord(consideredLower) == true)
         // An accent-only fix in `primary` ("fur" -> "für") wins over rare unaccented loanwords in
         // `supplement` (e.g. Leipzig corpus containing "fur").
@@ -885,7 +1006,7 @@ public final class Suggester {
         // split, the best single-word corrections and what was typed. Runs before the compound check
         // so "keineahnung" doesn't become the pseudo-compound "Keineahnung".
         var spaceSplitFix = false
-        if composer.isComposing, !typedValidPrimary, !umlautFix, !eszettFix, !contractionFix, !deUnambiguousNoun,
+        if composer.isComposing, !typedValidPrimary, !isKnownInSupplementRaw(considered), !umlautFix, !eszettFix, !contractionFix, !deUnambiguousNoun,
            !composer.isResumed, !composer.hasDigits, considered.count >= 4, mode != .off, !secondaryContextActive,
            !personalLower.contains(consideredLower), userHistory?.isValidWord(considered) != true {
             let splits = spaceSplits(of: considered, primary: primary)
@@ -949,15 +1070,15 @@ public final class Suggester {
            !blacklist.contains(consideredLower),
            (primary.isValidWord(capitalizedInput) || supplement?.isValidWord(capitalizedInput) == true) {
             let lp = lm.logProbabilities(context: context, words: [considered, capitalizedInput])
-            if lp.count == 2, lp[1] > lp[0] + 1.5 {
+            if lp.count == 2, lp[1] > lp[0] + mode.contextCapMargin {
                 promoteCorrection(transform(capitalizedInput), rawWord: capitalizedInput)
                 typedValidPrimary = false
                 contextCapFix = true
             }
         }
         // Context-aware German confusable pairs (das/dass, seit/seid, den/denn, wider/wieder):
-        // both spellings are valid dictionary words, so let GerPT2 resolve clear grammatical slips
-        // when the partner is clearly more probable (>1.8 log-prob, ~6x) in context.
+        // both spellings are valid dictionary words, so let the LM resolve clear grammatical slips
+        // when the partner is clearly more probable in context. On `.modest`, offer as suggestion only.
         var contextConfusableFix = false
         if primary.locale.hasPrefix("de"), !secondaryContextActive, typedValidPrimary,
            !eszettFix, !umlautFix, !contractionFix, !contextCapFix, mode != .off, !composer.isResumed,
@@ -965,10 +1086,17 @@ public final class Suggester {
            let partner = Self.germanConfusablePartner(for: considered),
            !blacklist.contains(partner.lowercased()) {
             let lp = lm.logProbabilities(context: context, words: [considered, partner])
-            if lp.count == 2, lp[1].isFinite, lp[0].isFinite, lp[1] > lp[0] + 1.8 {
-                promoteCorrection(transform(partner), rawWord: partner)
-                typedValidPrimary = false
-                contextConfusableFix = true
+            if lp.count == 2, lp[1].isFinite, lp[0].isFinite {
+                if mode.allowsRealWordAutoFix && lp[1] > lp[0] + mode.contextConfusableMargin {
+                    promoteCorrection(transform(partner), rawWord: partner)
+                    typedValidPrimary = false
+                    contextConfusableFix = true
+                } else if lp[1] > lp[0] + 1.5 {
+                    let w = transform(partner)
+                    list.removeAll { $0.word.lowercased() == w.lowercased() }
+                    list.insert((w, RawSuggestion(word: partner, score: 0, kindAndFlags: SuggestionKind.correction), true),
+                                at: min(1, list.count))
+                }
             }
         }
         let typedValidSecondary = !isTypedBlacklisted && !eszettFix && !typed.isEmpty && (typedInSecondaryResults
@@ -1002,6 +1130,12 @@ public final class Suggester {
             }
             let cands = rawCands
                 .map { (word: Self.keepTypedCapitals(of: considered, in: $0.word), probability: $0.probability) }
+            let effModelFixThreshold = mode.modelFixThreshold(base: Self.modelFixThreshold)
+            let effModelKeepThreshold = mode.modelKeepThreshold(base: Self.modelKeepThreshold)
+            let effAgreementMinProb = mode.agreementMinProbability(base: Self.agreementMinProbability)
+            let effRealWordFix = mode.realWordFixThreshold(base: Self.realWordFixThreshold)
+            let effRealWordFixStart = mode.realWordFixThresholdAtTextStart(base: Self.realWordFixThresholdAtTextStart)
+            let effRealWordTypedMax = mode.realWordTypedMax(base: Self.realWordTypedMax)
             if let top = cands.first {
                 if top.word.lowercased() == consideredLower {
                     // Same letters, other case: a confident capitalised noun for an all-lowercase
@@ -1016,24 +1150,25 @@ public final class Suggester {
                         modelFix = true
                         realWordFix = true
                     } else {
-                        modelKeep = top.probability >= Self.modelKeepThreshold
+                        modelKeep = top.probability >= effModelKeepThreshold
                     }
-                } else if !typedValidPrimary, !typedValidSecondary, top.probability >= Self.modelFixThreshold,
+                } else if !typedValidPrimary, !typedValidSecondary,
+                          top.probability >= (top.word.contains(" ") ? max(effModelFixThreshold, Self.modelFixThreshold) : effModelFixThreshold),
                           !blacklist.contains(top.word.lowercased()), isKnownModelOutput(top.word, primary: primary) {
                     promoteCorrection(transform(top.word), rawWord: top.word, caseInsensitiveDedupe: true)
                     modelFix = true
                 } else if typedValidPrimary || typedValidSecondary {
                     // Real-word error: the typed word exists but makes no sense here ("Deine Mutter
-                    // ist win" → "ein"). Only with a very confident model, a one-edit slip, and a
-                    // typed word the model itself finds unlikely; never for the user's own words.
-                    // At the start of a text the model has little to go on: only near-certain
-                    // fixes ("Och" → "Ich", not "Loch" → "Noch"), never of a word of another
-                    // enabled language ("stuck" → "Stück").
+                    // ist win" → "ein"). Only when the strength profile allows real-word fixes,
+                    // with a confident model, a one-edit slip, and a typed word the model itself
+                    // finds unlikely; never for the user's own words.
                     let pTyped = cands.first { $0.word.lowercased() == consideredLower }?.probability ?? 0
-                    let rwThreshold = hasNonEmptyContext ? Self.realWordFixThreshold
-                        : max(Self.realWordFixThreshold, Self.realWordFixThresholdAtTextStart)
-                    if hasNonEmptyContext || !typedValidSecondary, top.probability >= rwThreshold, pTyped <= Self.realWordTypedMax,
+                    let rwThreshold = hasNonEmptyContext ? effRealWordFix
+                        : max(effRealWordFix, effRealWordFixStart)
+                    if mode.allowsRealWordAutoFix,
+                       hasNonEmptyContext || !typedValidSecondary, top.probability >= rwThreshold, pTyped <= effRealWordTypedMax,
                        !top.word.contains(" "), !personalLower.contains(consideredLower),
+                       !recentWordsLower.contains(consideredLower),
                        userHistory?.isValidWord(considered) != true,
                        !blacklist.contains(top.word.lowercased()),
                        Self.isSingleEdit(consideredLower, top.word.lowercased()),
@@ -1045,7 +1180,7 @@ public final class Suggester {
                               !blacklist.contains(top.word.lowercased()),
                               Self.isSingleEdit(consideredLower, top.word.lowercased()),
                               isKnownForModelFix(top.word, primary: primary) {
-                        // Not sure enough to replace a real word, but offer it right after it.
+                        // Not sure enough (or modest mode) to replace a real word, but offer it right after it.
                         let w = transform(top.word)
                         list.removeAll { $0.word.lowercased() == w.lowercased() }
                         list.insert((w, RawSuggestion(word: top.word, score: 0, kindAndFlags: SuggestionKind.correction), true),
@@ -1073,7 +1208,7 @@ public final class Suggester {
             if !modelFix, !typedValidPrimary, !typedValidSecondary, let head = list.first, head.isPrimary,
                !head.raw.isKind(SuggestionKind.shortcut), !head.word.contains(" "),
                cands.contains(where: { $0.word.lowercased() == head.word.lowercased()
-                                       && $0.probability >= Self.agreementMinProbability }) {
+                                       && $0.probability >= effAgreementMinProb }) {
                 agreementFix = true
             }
         }
@@ -1209,6 +1344,7 @@ public final class Suggester {
         // Completion while typing (models trained on words cut mid-typing): the whole words the model
         // expects from the letters so far, typos included ("Rrfah" → "Erfahrungen"), right after the
         // best candidate. Suggestions only; the auto-correction on space stays as decided above.
+        var lmCompletionWords: [String] = []
         if !isPrediction, !secondaryContextActive, let lm = languageModel, composer.isComposing,
            considered.count >= Self.completionMinLetters, mode != .off, !composer.isResumed, !composer.hasDigits, !composer.isMostlyCaps,
            !(list.first?.raw.isKind(SuggestionKind.shortcut) ?? false) {
@@ -1231,10 +1367,27 @@ public final class Suggester {
                       !list.prefix(at + 1).contains(where: { $0.word.lowercased() == w.lowercased() }),
                       isKnownModelOutput(c.word, primary: primary)
                 else { continue }
+                lmCompletionWords.append(w)
                 list.removeAll { $0.word.lowercased() == w.lowercased() }
                 list.insert((w, RawSuggestion(word: c.word, score: 0, kindAndFlags: SuggestionKind.prediction), true),
                             at: min(at, list.count))
                 at += 1
+            }
+        }
+        // Session-recency prefix completions: words recently used in this conversation (e.g. names
+        // or project terms) surface early when typing their prefix.
+        if !isPrediction, composer.isComposing, considered.count >= 2, !recentWords.isEmpty,
+           !(list.first?.raw.isKind(SuggestionKind.shortcut) ?? false) {
+            for rw in recentWords {
+                let rwLower = rw.lowercased()
+                guard rwLower.count > consideredLower.count, rwLower.hasPrefix(consideredLower),
+                      !blacklist.contains(rwLower) else { continue }
+                let w = transform(rw)
+                guard !list.prefix(2).contains(where: { $0.word.lowercased() == w.lowercased() }) else { break }
+                list.removeAll { $0.word.lowercased() == w.lowercased() }
+                list.insert((w, RawSuggestion(word: rw, score: 0, kindAndFlags: SuggestionKind.completion), true),
+                            at: min(1, list.count))
+                break
             }
         }
 
@@ -1262,6 +1415,8 @@ public final class Suggester {
         } ?? false)
         let allowsToBeAutoCorrected = realWordFix || (!wouldOnlyStripAccents && consideredLongEnough && !typedValidPrimary
             && (!typedValidSecondary || ((accentOnlyFix || caseOnlyFix) && spellingRules.accentFixBeatsSecondary) || contextCapFix || contractionFix || contextConfusableFix))
+        let isKnownDictionaryWord = primary.isValidWord(considered) || primary.isValidWord(consideredLower)
+            || isKnownInSupplementRaw(considered)
         var willAutoCorrect = false
         if autoCorrectEnabled && mode != .off && allowsToBeAutoCorrected && !isPrediction, let first = firstPrimary,
            (first.isPrimary || secondaryContextActive || contractionFix),
@@ -1270,11 +1425,19 @@ public final class Suggester {
            !first.raw.isKind(SuggestionKind.shortcut), !looksLikeURL(typed),
            // Don't "correct" a normally typed word into an acronym ("Sl" -> "SL").
            !(first.word.count > 1 && first.word == first.word.uppercased() && first.word.lowercased() == typed.lowercased()) {
-            if first.raw.isKind(SuggestionKind.whitelist) || accentOnlyFix || caseOnlyFix || umlautFix || eszettFix || contractionFix || contextCapFix || contextConfusableFix || fallbackAutoFix || spaceSplitFix || modelFix || agreementFix {
-                willAutoCorrect = true
-            } else if first.raw.isAppropriateForAutoCorrection, !modelKeep {
-                let score = normalizedScore(typed: considered, suggestion: first.raw.word, score: first.raw.score)
-                willAutoCorrect = score >= threshold
+            let explicitSpellingFix = first.raw.isKind(SuggestionKind.whitelist) || accentOnlyFix || caseOnlyFix
+                || umlautFix || eszettFix || contractionFix || contextCapFix || contextConfusableFix
+            // Never auto-replace a known dictionary word (including rare extended-dictionary entries
+            // like "eingipsen" or "unbetreut") with a candidate more than 1 edit away.
+            let blockedByKnownWordDistance = isKnownDictionaryWord && !explicitSpellingFix
+                && Self.damerauLevenshtein(consideredLower, first.raw.word.lowercased()) > 1
+            if !blockedByKnownWordDistance {
+                if explicitSpellingFix || fallbackAutoFix || spaceSplitFix || modelFix || agreementFix {
+                    willAutoCorrect = true
+                } else if first.raw.isAppropriateForAutoCorrection, !modelKeep {
+                    let score = normalizedScore(typed: considered, suggestion: first.raw.word, score: first.raw.score)
+                    willAutoCorrect = score >= threshold
+                }
             }
         }
         // Acronyms ("IC", "SV") only up front when typed in capitals: for lower-case letters they
@@ -1292,11 +1455,15 @@ public final class Suggester {
             if !moved.isEmpty { list = head + moved + list[i...] }
         }
 
-        let typedFoundInDictionaries = typedValidPrimary || typedValidSecondary
+        let typedFoundInDictionaries = typedValidPrimary || typedValidSecondary || isKnownInSupplementRaw(considered)
+        let isRecognizedWholeWord = !isTypedBlacklisted && typedFoundInDictionaries
+            && (considered.count > 1 || (primary.locale.hasPrefix("en") && (consideredLower == "i" || consideredLower == "a")))
 
         return SuggestedWords(typedWord: typed, candidates: list.prefix(maxCount).map(\.word),
                               isTypedWordValid: !isTypedBlacklisted && (typedFoundInDictionaries || (!isPrediction && !allowsToBeAutoCorrected)),
-                              willAutoCorrect: willAutoCorrect, isPrediction: isPrediction)
+                              isTypedWordRecognized: isRecognizedWholeWord,
+                              willAutoCorrect: willAutoCorrect, isPrediction: isPrediction,
+                              lmCompletionWords: lmCompletionWords)
     }
 
     /// In-model correction: minimum P(candidate | context, typed) to auto-correct to it, and the

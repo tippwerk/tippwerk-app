@@ -3051,9 +3051,14 @@
       }
     },
     "Normal": {
-      "extractionState": "manual",
       "localizations": {
         "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Normal"
+          }
+        },
+        "en": {
           "stringUnit": {
             "state": "translated",
             "value": "Normal"
@@ -3937,6 +3942,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Standardbelegung wiederherstellen?"
+          }
+        }
+      }
+    },
+    "Restore “%@”": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ wiederherstellen"
           }
         }
       }
@@ -4839,17 +4855,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Auf der Löschtaste nach links wischen löscht, zurückwischen stellt wieder her. Nach dem Loslassen holt ↺ in der Vorschlagsleiste den Text zurück."
-          }
-        }
-      }
-    },
-    "Restore “%@”": {
-      "extractionState": "manual",
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "„%@“ wiederherstellen"
           }
         }
       }

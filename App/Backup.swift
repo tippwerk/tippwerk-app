@@ -48,9 +48,9 @@ enum Backup {
 
     // MARK: Settings (JSON, also the old backup format)
 
-    /// Every setting except the one-off "forget learned words" request.
+    /// Every setting except the one-off "forget learned words" request and binary touch calibration.
     static var settingsKeys: [String] {
-        KeyboardSettings.Key.allCases.filter { $0 != .forgetLearnedWordsAt }.map(\.rawValue)
+        KeyboardSettings.Key.allCases.filter { $0 != .forgetLearnedWordsAt && $0 != .touchOffsets }.map(\.rawValue)
     }
 
     static func settingsData() -> Data {

@@ -125,7 +125,7 @@ final class TransformerLMTests: XCTestCase {
             ("Ein ", "backup", "Backup"),
             ("von meinem jetzigen ", "stand", "Stand"),
         ]
-        for mode in [AutoCorrectMode.modest, .aggressive, .veryAggressive] {
+        for mode in [AutoCorrectMode.modest, .normal, .aggressive] {
             let s = Suggester(primary: TestDicts.de)
             s.supplement = TestDicts.deExtended
             s.secondary = [TestDicts.en]

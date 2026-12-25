@@ -101,14 +101,22 @@ struct KeyboardSettings {
         case forgetLearnedWordsAt
         /// Opt-in on-device typing log for model evaluation (Bool, default off).
         case typingLog
+        /// Learned per-key thumb offset calibration (JSON Data of TouchOffsetCalibrator entries).
+        case touchOffsets
     }
 
     static func bool(_ key: Key, default value: Bool = true) -> Bool {
         defaults.object(forKey: key.rawValue) as? Bool ?? value
     }
 
-    /// "modest" / "aggressive" / "veryAggressive"
-    static var autoCorrectStrength: String { defaults.string(forKey: Key.autoCorrectStrength.rawValue) ?? "modest" }
+    /// "modest" / "normal" / "aggressive" (legacy "veryAggressive" maps to "aggressive")
+    static var autoCorrectStrength: String {
+        switch defaults.string(forKey: Key.autoCorrectStrength.rawValue) {
+        case "modest": return "modest"
+        case "aggressive", "veryAggressive": return "aggressive"
+        default: return "normal"
+        }
+    }
     /// Swipe left on backspace: "off" / "characters" / "words" (default: characters).
     static var deleteSwipe: String { defaults.string(forKey: Key.deleteSwipe.rawValue) ?? "characters" }
     /// Horizontal swipe on the space bar: "cursor" / "language" / "off".
