@@ -398,6 +398,57 @@ final class TypingOptionsTests: TypingTestCase {
         XCTAssertEqual(doc.text, "Ich will 🍕 ")
     }
 
+    func testEmojiPhraseSuggestionsGermanAndEnglish() {
+        let wordMap = ["pizza": "🍕"]
+        logic.emojiMatch = { words, allowSingle in
+            EmojiShortcuts.match(trailingWords: words, language: "de", wordMap: wordMap, allowSingleWord: allowSingle)
+        }
+        // 2-word phrase while composing appends emoji instead of erasing the second word
+        tap("gute nacht")
+        XCTAssertEqual(logic.suggestions.emoji, "🌙")
+        XCTAssertFalse(logic.suggestions.emojiReplacesWord)
+        logic.pickEmoji("🌙", in: doc)
+        XCTAssertEqual(doc.text, "Gute nacht 🌙 ")
+        XCTAssertNil(logic.suggestions.emoji)
+
+        // 3-word phrase + punctuation
+        doc = FakeDoc("")
+        logic.onExternalChange(in: doc)
+        tap("bin gleich da!")
+        XCTAssertEqual(logic.suggestions.emoji, "🏃")
+        logic.pickEmoji("🏃", in: doc)
+        XCTAssertEqual(doc.text, "Bin gleich da! 🏃 ")
+
+        // Mood word ("haha") appends instead of replacing
+        doc = FakeDoc("")
+        logic.onExternalChange(in: doc)
+        tap("haha")
+        XCTAssertEqual(logic.suggestions.emoji, "😂")
+        XCTAssertFalse(logic.suggestions.emojiReplacesWord)
+        logic.pickEmoji("😂", in: doc)
+        XCTAssertEqual(doc.text, "Haha 😂 ")
+
+        // Literal noun ("pizza") still replaces while composing
+        doc = FakeDoc("")
+        logic.onExternalChange(in: doc)
+        tap("pizza")
+        XCTAssertEqual(logic.suggestions.emoji, "🍕")
+        XCTAssertTrue(logic.suggestions.emojiReplacesWord)
+        logic.pickEmoji("🍕", in: doc)
+        XCTAssertEqual(doc.text, "🍕 ")
+
+        // English phrases
+        logic.emojiMatch = { words, allowSingle in
+            EmojiShortcuts.match(trailingWords: words, language: "en", wordMap: wordMap, allowSingleWord: allowSingle)
+        }
+        doc = FakeDoc("")
+        logic.onExternalChange(in: doc)
+        tap("happy birthday ")
+        XCTAssertEqual(logic.suggestions.emoji, "🎂")
+        logic.pickEmoji("🎂", in: doc)
+        XCTAssertEqual(doc.text, "Happy birthday 🎂 ")
+    }
+
     func testDeleteWord() {
         doc = FakeDoc("Hallo liebe Welt ")
         logic.onExternalChange(in: doc)

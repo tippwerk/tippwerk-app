@@ -76,6 +76,10 @@ public final class InputLogic {
     public var revertCorrectionOnBackspace = true
     /// Word -> emoji for the current language (emoji suggestions); nil = off.
     public var emojiShortcut: ((String) -> String?)?
+    /// Phrase/mood/word emoji matcher for the current language (up to 3 trailing lowercased words,
+    /// oldest -> newest, plus whether single-word noun lookup is allowed). Takes precedence over
+    /// `emojiShortcut` when set.
+    public var emojiMatch: ((_ trailingWords: [String], _ allowSingleWord: Bool) -> EmojiShortcuts.EmojiMatch?)?
 
     /// Automatic spaces mode.
     public enum AutoSpaceMode: String {
@@ -456,15 +460,21 @@ public final class InputLogic {
         afterInput(doc)
     }
 
-    /// Tapped the emoji suggestion: replaces the word being typed, or follows the previous word.
+    /// Tapped the emoji suggestion: replaces the word being typed (for literal noun shortcuts),
+    /// or appends after the word/phrase.
     public func pickEmoji(_ emoji: String, in doc: TextDocument) {
         if held({ [unowned self] in self.pickEmoji(emoji, in: doc) }) { return }
+        let replacesWord = suggestions.emojiReplacesWord
         endUndoOffer()
         swiped = nil
         lastAutoCorrection = nil
         lastSpaceTime = nil
         if composer.isComposing {
-            for _ in 0..<composer.typedWord.count { doc.deleteBackward() }
+            if replacesWord {
+                for _ in 0..<composer.typedWord.count { doc.deleteBackward() }
+            } else {
+                doc.insertText(" ")
+            }
         } else if let last = doc.contextBefore?.last, !last.isWhitespace {
             doc.insertText(" ")
         }
@@ -795,7 +805,9 @@ public final class InputLogic {
                 swiped = (s.word, remaining)
                 var updated = SuggestedWords(typedWord: s.word, candidates: remaining, isTypedWordValid: true,
                                              isTypedWordRecognized: true, willAutoCorrect: false, isPrediction: false)
-                updated.emoji = emojiShortcut.flatMap { $0(s.word.lowercased()) }
+                let match = emojiSuggestion(contextBefore: doc.contextBefore, swipedWord: s.word)
+                updated.emoji = match?.emoji
+                updated.emojiReplacesWord = false
                 updated.isGestureResult = true
                 show(updated)
                 onChange?()
@@ -1056,7 +1068,9 @@ public final class InputLogic {
         if let s = swiped {
             var words = SuggestedWords(typedWord: s.word, candidates: s.alternatives, isTypedWordValid: true,
                                        isTypedWordRecognized: true, willAutoCorrect: false, isPrediction: false)
-            words.emoji = emojiShortcut.flatMap { $0(s.word.lowercased()) }
+            let match = emojiSuggestion(contextBefore: contextBefore, swipedWord: s.word)
+            words.emoji = match?.emoji
+            words.emojiReplacesWord = false
             words.isGestureResult = true
             show(words)
             return
@@ -1066,7 +1080,7 @@ public final class InputLogic {
         let generation = requestedGeneration
         latestGeneration.set(generation)
         let request = suggestionRequest(contextBefore: contextBefore)
-        let emoji = emojiSuggestion(contextBefore: contextBefore)
+        let emojiMatchResult = emojiSuggestion(contextBefore: contextBefore)
         let latest = latestGeneration
         isRequestingSuggestions = true
         defer { isRequestingSuggestions = false }
@@ -1077,7 +1091,8 @@ public final class InputLogic {
             let t0 = DispatchTime.now().uptimeNanoseconds
             var words = Self.compute(request, with: suggester)
             perf?.add(ms: PerfStats.ms(since: t0), composing: request.composer.isComposing)
-            words.emoji = emoji
+            words.emoji = emojiMatchResult?.emoji
+            words.emojiReplacesWord = emojiMatchResult?.replacesWord ?? true
             self?.lastComputed = (generation, words)
             return words
         }, then: { [weak self] words in
@@ -1106,17 +1121,80 @@ public final class InputLogic {
         }
     }
 
-    /// Port of EmojiDictionary.lookupEmoji: the typed word, or the previous word right after it.
-    private func emojiSuggestion(contextBefore: String?) -> String? {
-        guard let emojiShortcut, !traits.isLiteralField else { return nil }
+    /// Emoji lookup for the current word/phrase or the just-finished word/phrase.
+    private func emojiSuggestion(contextBefore: String?, swipedWord: String? = nil) -> EmojiShortcuts.EmojiMatch? {
+        guard (emojiMatch != nil || emojiShortcut != nil), !traits.isLiteralField else { return nil }
         let valid: (String) -> Bool = { $0.count > 2 || $0.allSatisfy(\.isUppercase) }
+
+        func lookup(_ words: [String], lastRaw: String) -> EmojiShortcuts.EmojiMatch? {
+            guard !words.isEmpty else { return nil }
+            let allowSingle = valid(lastRaw)
+            if let emojiMatch {
+                return emojiMatch(words, allowSingle)
+            }
+            if allowSingle, let e = emojiShortcut?(lastRaw.lowercased()) {
+                return EmojiShortcuts.EmojiMatch(emoji: e, replacesWord: true)
+            }
+            return nil
+        }
+
+        if let swipedWord, !swipedWord.isEmpty {
+            let ctx = contextBefore ?? ""
+            let prev = Self.trailingWords(in: ctx, maxCount: 3)
+            if prev.last?.lowercased() == swipedWord.lowercased() {
+                return lookup(prev.map { $0.lowercased() }, lastRaw: swipedWord)
+            }
+            let combined = (prev.suffix(2).map { $0.lowercased() }) + [swipedWord.lowercased()]
+            return lookup(combined, lastRaw: swipedWord)
+        }
+
         if composer.isComposing {
             let w = composer.typedWord
-            return valid(w) ? emojiShortcut(w.lowercased()) : nil
+            guard !w.isEmpty else { return nil }
+            var prefix = Substring(contextBefore ?? "")
+            if prefix.hasSuffix(w) { prefix = prefix.dropLast(w.count) }
+            let prev = Self.trailingWords(in: String(prefix), maxCount: 2, allowTrailingSpace: true)
+            let words = prev.map { $0.lowercased() } + [w.lowercased()]
+            return lookup(words, lastRaw: w)
         }
-        guard let ctx = contextBefore, ctx.last == " " else { return nil }
-        let prev = Self.trailingWord(String(ctx.dropLast()))
-        return !prev.isEmpty && valid(prev) ? emojiShortcut(prev.lowercased()) : nil
+
+        guard let ctx = contextBefore, let last = ctx.last else { return nil }
+        let isPunct = last == "!" || last == "?" || last == "." || last == ","
+        guard last == " " || isPunct else { return nil }
+        var trimmed = Substring(ctx)
+        if trimmed.last == " " { trimmed = trimmed.dropLast() }
+        if let tail = trimmed.last, tail == "!" || tail == "?" || tail == "." || tail == "," {
+            trimmed = trimmed.dropLast()
+        }
+        guard let endChar = trimmed.last, Self.isWordCharacter(endChar) else { return nil }
+        let words = Self.trailingWords(in: String(trimmed), maxCount: 3)
+        guard let lastWord = words.last else { return nil }
+        return lookup(words.map { $0.lowercased() }, lastRaw: lastWord)
+    }
+
+    /// Up to `maxCount` consecutive words (oldest -> newest) at the end of `s`, separated only by
+    /// single spaces. Stops at sentence boundaries or non-space punctuation so unrelated words
+    /// across sentences don't accidentally form a phrase.
+    static func trailingWords(in s: String, maxCount: Int, allowTrailingSpace: Bool = false) -> [String] {
+        var sub = Substring(s)
+        if allowTrailingSpace, sub.last == " " { sub = sub.dropLast() }
+        var out: [String] = []
+        out.reserveCapacity(maxCount)
+        while out.count < maxCount {
+            var wordChars: [Character] = []
+            while let c = sub.last, isWordCharacter(c) {
+                wordChars.append(c)
+                sub = sub.dropLast()
+            }
+            guard !wordChars.isEmpty else { break }
+            out.append(String(wordChars.reversed()))
+            if sub.last == " " {
+                sub = sub.dropLast()
+            } else {
+                break
+            }
+        }
+        return out.reversed()
     }
 
     private func updateAutoShift(contextBefore: String?) {

@@ -61,8 +61,11 @@ public struct SuggestedWords: Equatable {
     public var isTypedWordRecognized: Bool = false
     public var willAutoCorrect: Bool
     public var isPrediction: Bool
-    /// Emoji suggestion for the typed (or just finished) word.
+    /// Emoji suggestion for the typed (or just finished) word or phrase.
     public var emoji: String? = nil
+    /// Whether picking `emoji` while composing replaces `typedWord` (true for literal nouns like
+    /// "pizza" -> 🍕) or appends after it (false for phrases like "gute nacht" and moods like "haha").
+    public var emojiReplacesWord = true
     /// The word was swiped: `typedWord` is the inserted word, `candidates` its alternatives.
     public var isGestureResult = false
     /// Text the last delete swipe removed, offered for putting it back.

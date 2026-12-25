@@ -1687,13 +1687,25 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     private var loadingEmojiShortcuts = Set<Language>()
 
     private func updateEmojiShortcuts() {
-        guard emojiSuggestionsEnabled else { logic.emojiShortcut = nil; return }
-        let lang = language
-        if let map = emojiShortcuts[lang] {
-            logic.emojiShortcut = { map[$0] }
+        guard emojiSuggestionsEnabled else {
+            logic.emojiShortcut = nil
+            logic.emojiMatch = nil
             return
         }
+        let lang = language
+        let langCode = lang.rawValue
+        if let map = emojiShortcuts[lang] {
+            logic.emojiShortcut = { map[$0] }
+            logic.emojiMatch = { words, allowSingle in
+                EmojiShortcuts.match(trailingWords: words, language: langCode, wordMap: map, allowSingleWord: allowSingle)
+            }
+            return
+        }
+        // Phrases & mood words work immediately with 0 ms latency even while the CLDR/gemoji map loads.
         logic.emojiShortcut = nil
+        logic.emojiMatch = { words, allowSingle in
+            EmojiShortcuts.match(trailingWords: words, language: langCode, wordMap: [:], allowSingleWord: allowSingle)
+        }
         // Wait until the first frame is on screen so opening animation never competes with disk I/O.
         guard hasAppeared, !loadingEmojiShortcuts.contains(lang) else { return }
         loadingEmojiShortcuts.insert(lang)
