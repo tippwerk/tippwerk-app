@@ -938,6 +938,15 @@ public final class Suggester {
             promoteCorrection(w, rawWord: contracted, isPrimary: !secondaryContextActive, caseInsensitiveDedupe: true)
             contractionFix = true
         }
+        // English pronoun "i" / "i'm" / "i'll" / "i've" / "i'd" -> "I…": the lower-case form is in the
+        // dictionary, so nothing else would correct it.
+        if composer.isComposing, !contractionFix, mode != .off,
+           primary.locale.hasPrefix("en") || (secondaryContextActive && secondaryHasEnglish),
+           let fixed = Self.englishPronounFix(for: considered),
+           !personalLower.contains(considered) {
+            promoteCorrection(fixed, rawWord: fixed, isPrimary: !secondaryContextActive, caseInsensitiveDedupe: true)
+            contractionFix = true
+        }
         // Don't offer the Swiss/misspelt forms themselves ("weisse" next to "weiße").
         if spellingRules.eszett {
             list.removeAll { c in c.isPrimary && isRareGermanSpelling(c.raw.word, in: primary) }
@@ -1836,6 +1845,16 @@ public final class Suggester {
     private static let contextEnglishContractions: [String: String] = [
         "im": "I'm", "id": "I'd", "hes": "he's", "its": "it's",
     ]
+
+    /// "i" -> "I", "i'm" / "i’ll" -> "I'm" / "I’ll" (apostrophe kept as typed); nil for anything else.
+    static func englishPronounFix(for word: String) -> String? {
+        guard word.first == "i" else { return nil }
+        let rest = word.dropFirst()
+        if rest.isEmpty { return "I" }
+        guard let a = rest.first, a == "'" || a == "’",
+              ["m", "ll", "ve", "d"].contains(rest.dropFirst().lowercased()) else { return nil }
+        return "I" + rest
+    }
 
     static func contractionFix(
         for word: String,

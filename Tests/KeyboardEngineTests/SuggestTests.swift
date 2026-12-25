@@ -43,6 +43,18 @@ final class SuggestTests: XCTestCase {
         XCTAssertTrue(r2.candidates.prefix(5).contains("hello"), "\(r2)")
     }
 
+    func testEnglishPronounCapitalized() {
+        for (typed, want) in [("i", "I"), ("i'm", "I'm"), ("i'll", "I'll")] {
+            let r = run(typed, dict: TestDicts.en, layout: Layouts.qwerty(showGlobe: false))
+            XCTAssertEqual(r.autoCorrection, want, "\(r)")
+        }
+        XCTAssertNil(Suggester.englishPronounFix(for: "in"))
+        XCTAssertNil(Suggester.englishPronounFix(for: "i'x"))
+        // German keyboard without English: "i" stays as typed.
+        let de = run("i", dict: TestDicts.de, layout: Layouts.german(showGlobe: false))
+        XCTAssertNotEqual(de.autoCorrection, "I", "\(de)")
+    }
+
     func testValidWordNotCorrected() {
         let r = run("hello", dict: TestDicts.en, layout: Layouts.qwerty(showGlobe: false))
         XCTAssertFalse(r.willAutoCorrect, "\(r)")
