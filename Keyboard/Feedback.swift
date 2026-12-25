@@ -55,6 +55,21 @@ enum Feedback {
         notificationGenerator.notificationOccurred(.success)
     }
 
+    /// Tactile (and optional subtle sound) feedback when voice input starts or finishes recording.
+    static func voiceStart(playSound: Bool) {
+        if playSound && soundEnabled && hasFullAccess {
+            AudioServicesPlaySystemSound(1113)
+        }
+        haptic(intensity: 0.55)
+    }
+
+    static func voiceStop(playSound: Bool) {
+        if playSound && soundEnabled && hasFullAccess {
+            AudioServicesPlaySystemSound(1114)
+        }
+        haptic(intensity: 0.45)
+    }
+
     /// Call on touch-down of anything that gives feedback later (on lift or after a hold).
     static func prepare() {
         if hapticsEnabled {

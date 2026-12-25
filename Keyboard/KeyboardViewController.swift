@@ -494,6 +494,17 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         strip.onPasteText = { [weak self] text in self?.insertPasted(text) }
         strip.onAutoFill = { [weak self] in self?.advanceToNextInputMode() }
         strip.onAction = { [weak self] in self?.perform($0) }
+        strip.onCursorCommand = { [weak self] cmd in self?.textEdit(cmd) }
+        strip.onExpandTextEdit = { [weak self] in
+            guard let self else { return }
+            self.strip.setCursorBarVisible(false)
+            self.setPanel(.textEdit)
+        }
+        strip.onCloseCursorBar = { [weak self] in
+            guard let self else { return }
+            self.strip.setCursorBarVisible(false)
+            self.render()
+        }
         // The microphone is one tap away: load the speech model already.
         strip.onActionsShown = { [weak self] in self?.prepareDictation("action bar opened") }
         // Closing the action bar also closes a panel opened from it: otherwise the panel stayed
@@ -650,6 +661,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         if isDraggingCursor {
             // Many apps (Notes, Messages, Safari) fire textDidChange on every adjustTextPosition;
             // skip trait/suggestion/LM work until the finger lifts so trackpad gliding stays 120 Hz.
+            updateCursorLoupe()
             if document.contextBefore != expectedContextBefore {
                 document.reset()
                 logic.deferringSuggestions { logic.onExternalChange(in: document) }
@@ -673,6 +685,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
             document.reset()
             // While dragging the cursor, suggestions wait until the finger is lifted.
             if isDraggingCursor {
+                updateCursorLoupe()
                 logic.deferringSuggestions { logic.onExternalChange(in: document) }
             } else {
                 logic.onExternalChange(in: document)
@@ -1197,6 +1210,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
             emojiView = nil
             EmojiCatalog.release()
         }
+        if p != .keys { strip.setCursorBarVisible(false) }
         if p == .textEdit { _ = textEditPanel }
         if p == .allActions { allActionsPanel.show(excluding: strip.actions); allActionsPanel.isHidden = false }
         else { allActionsPanelIfLoaded?.isHidden = true }
@@ -1264,7 +1278,16 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
 
     private func perform(_ action: SuggestionStripView.Action) {
         switch action {
-        case .textEdit: setPanel(panel == .textEdit ? .keys : .textEdit)
+        case .textEdit:
+            if panel == .textEdit {
+                setPanel(.keys)
+            } else if strip.isShowingCursorBar {
+                strip.setCursorBarVisible(false)
+            } else if showsSuggestionRow {
+                strip.setCursorBarVisible(true)
+            } else {
+                setPanel(.textEdit)
+            }
         case .emoji: setPanel(.emoji)
         case .voice: panel == .voice ? cancelDictation() : startDictation()
         case .dismiss:
@@ -1321,6 +1344,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
             switch event {
             case .recording: self.voicePanel.show(.recording)
             case .level(let level): self.voicePanel.setLevel(level)
+            case .silenceProgress(let progress): self.voicePanel.setSilenceProgress(progress)
             case .transcribing(let load): self.voicePanel.show(.transcribing(loading: load))
             case .done(let text):
                 self.insertDictation(text)
@@ -1408,8 +1432,23 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     /// mid-sentence casing (never lowercasing German nouns, acronyms, or English "I").
     private func insertDictation(_ text: String) {
         guard !text.isEmpty else { return }
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
         var t = text
+        if Dictation.preferPersonalWords {
+            let personal = KeyboardSettings.personalWords(for: language.rawValue)
+            if !personal.isEmpty {
+                let primary = dictionaries[language]
+                t = VoiceVocabularyCorrector.apply(
+                    to: t,
+                    personalWords: personal,
+                    language: language.rawValue,
+                    isCommonWord: { word in
+                        guard let primary else { return false }
+                        return primary.probability(of: word) >= 120
+                    }
+                )
+            }
+        }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
         if !before.isEmpty, !InputLogic.isSentenceStart(before) {
             t = adjustMidSentenceCasing(t)
         }
@@ -2495,8 +2534,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     func keyboardViewDidLongPressActionKey(_ view: KeyboardView) {
         if let action = actionKeyHold {
             perform(action)
-        } else if strip.isShowingActions || panel != .keys {
+        } else if strip.isShowingActions || strip.isShowingCursorBar || panel != .keys {
             strip.setActionsVisible(false)
+            strip.setCursorBarVisible(false)
             setPanel(.keys)
         } else if showsSuggestionRow {
             strip.setActionsVisible(true)
@@ -2631,16 +2671,35 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         logic.endDeleteSwipe(in: document)
     }
 
+    private func updateCursorLoupe() {
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        strip.updateCursorPreview(before: before, after: after)
+    }
+
     func keyboardView(_ view: KeyboardView, didChangeCursorMode active: Bool) {
         guard panel != .emojiSearch else { return }
         isDraggingCursor = active
+        if active { updateCursorLoupe() }
         strip.setCursorMode(active, animated: true)
     }
 
     func keyboardView(_ view: KeyboardView, moveCursorBy offset: Int) {
         guard panel != .emojiSearch else { return }
         isDraggingCursor = true
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        let crossedWordBoundary: Bool
+        if offset < 0, let prev = before.last {
+            crossedWordBoundary = prev.isWhitespace
+        } else if offset > 0, let next = after.first {
+            crossedWordBoundary = next.isWhitespace
+        } else {
+            crossedWordBoundary = false
+        }
         textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        if crossedWordBoundary { Feedback.haptic(intensity: 0.42) }
+        updateCursorLoupe()
         // selectionDidChange will report an external change -> composer resets.
     }
 
@@ -2648,6 +2707,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         guard panel != .emojiSearch else { return }
         isDraggingCursor = true
         textEdit(up ? .up : .down)
+        updateCursorLoupe()
     }
 
     func keyboardViewDidEndRepeatOrDrag(_ view: KeyboardView) {

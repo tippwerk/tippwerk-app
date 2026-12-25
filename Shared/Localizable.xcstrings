@@ -651,6 +651,17 @@
         }
       }
     },
+    "Automatically stops recording after a pause in speech, and restores names and custom terms from your personal dictionary.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stoppt die Aufnahme automatisch nach einer Sprechpause und stellt Namen und Fachbegriffe aus deinem persönlichen Wörterbuch wieder her."
+          }
+        }
+      }
+    },
     "Back": {
       "extractionState": "manual",
       "localizations": {
@@ -2643,6 +2654,17 @@
         }
       }
     },
+    "Long (2.8 s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lang (2,8 s)"
+          }
+        }
+      }
+    },
     "Long Press": {
       "extractionState": "manual",
       "localizations": {
@@ -2738,6 +2760,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Weitere Symbole"
+          }
+        }
+      }
+    },
+    "More text editing tools": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weitere Textbearbeitung"
           }
         }
       }
@@ -3062,6 +3095,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Normal"
+          }
+        }
+      }
+    },
+    "Normal (1.8 s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Normal (1,8 s)"
           }
         }
       }
@@ -3601,6 +3645,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hochformat"
+          }
+        }
+      }
+    },
+    "Prefer personal words": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eigene Wörter bevorzugen"
           }
         }
       }
@@ -4243,6 +4298,17 @@
         }
       }
     },
+    "Short (1.2 s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kurz (1,2 s)"
+          }
+        }
+      }
+    },
     "Short dialogue and chat sentences used as training data for the language model.": {
       "extractionState": "manual",
       "localizations": {
@@ -4584,6 +4650,17 @@
         }
       }
     },
+    "Start & stop sounds": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start- & Stopp-Töne"
+          }
+        }
+      }
+    },
     "Start from": {
       "extractionState": "manual",
       "localizations": {
@@ -4624,6 +4701,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Spracheingabe startet …"
+          }
+        }
+      }
+    },
+    "Stop on silence": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bei Stille stoppen"
           }
         }
       }

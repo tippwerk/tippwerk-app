@@ -19,6 +19,8 @@ final class VoicePanel: UIView {
     private let label = UILabel()
     private let cancel = UIButton(type: .custom)
     private let done = UIButton(type: .custom)
+    /// Circular countdown ring around `done` showing automatic silence-stop progress (0…1).
+    private let silenceRing = CAShapeLayer()
     private var started: Date?
     private var timer: Timer?
     private var status: Status = .starting
@@ -56,6 +58,14 @@ final class VoicePanel: UIView {
         done.backgroundColor = theme.accent
         done.tintColor = theme.onAccent
         done.accessibilityLabel = String(localized: "Done")
+        silenceRing.fillColor = UIColor.clear.cgColor
+        silenceRing.strokeColor = theme.accent.withAlphaComponent(0.85).cgColor
+        silenceRing.lineWidth = 3.5
+        silenceRing.lineCap = .round
+        silenceRing.strokeStart = 0
+        silenceRing.strokeEnd = 0
+        silenceRing.isHidden = true
+        layer.addSublayer(silenceRing)
         cancel.addAction(UIAction { [weak self] _ in
             Feedback.click()
             self?.onCancel?()
@@ -105,6 +115,7 @@ final class VoicePanel: UIView {
         status = s
         timer?.invalidate()
         timer = nil
+        setSilenceProgress(0)
         done.isHidden = false
         done.isEnabled = true
         done.alpha = 1
@@ -122,7 +133,7 @@ final class VoicePanel: UIView {
         case .recording:
             if started == nil {
                 started = Date()
-                Feedback.haptic(intensity: 0.5)
+                Feedback.voiceStart(playSound: Dictation.soundFeedback)
             }
             updateTime()
             timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateTime() }
@@ -166,6 +177,17 @@ final class VoicePanel: UIView {
         wave.setLevel(CGFloat(value))
     }
 
+    /// Progress (0…1) of the automatic silence-stop countdown ring around ✓.
+    func setSilenceProgress(_ progress: Float) {
+        let clamped = CGFloat(min(max(progress, 0), 1))
+        CATransaction.begin()
+        CATransaction.setDisableActions(clamped == 0)
+        CATransaction.setAnimationDuration(0.12)
+        silenceRing.isHidden = clamped <= 0.001
+        silenceRing.strokeEnd = clamped
+        CATransaction.commit()
+    }
+
     private func updateTime() {
         let s = Int(Date().timeIntervalSince(started ?? Date()))
         label.text = String(localized: "Listening …") + String(format: "  %d:%02d", s / 60, s % 60)
@@ -177,6 +199,16 @@ final class VoicePanel: UIView {
         let size: CGFloat = 56, side: CGFloat = 24, gap: CGFloat = 14
         cancel.frame = CGRect(x: side, y: midY - size / 2, width: size, height: size)
         done.frame = CGRect(x: bounds.width - side - size, y: midY - size / 2, width: size, height: size)
+        let ringRadius = size / 2 + 4.5
+        let ringCenter = CGPoint(x: done.frame.midX, y: done.frame.midY)
+        silenceRing.frame = bounds
+        silenceRing.path = UIBezierPath(
+            arcCenter: ringCenter,
+            radius: ringRadius,
+            startAngle: -.pi / 2,
+            endAngle: 1.5 * .pi,
+            clockwise: true
+        ).cgPath
         let pillX = cancel.frame.maxX + gap
         let height: CGFloat = 52
         pill.frame = CGRect(x: pillX, y: midY - height / 2, width: done.frame.minX - gap - pillX, height: height)

@@ -122,17 +122,39 @@ final class SuggestionStripView: UIView {
     private var autoFillKind: AutoFillKind?
     private var isShowingAutoFill: Bool { autoFillKind != nil }
     private(set) var isCursorMode = false
+    /// Compact inline cursor bar (`⇤ ← → ⇥ ⤢ ✕`) directly in the strip so the keyboard stays open.
+    private(set) var isShowingCursorBar = false
+    var onCursorCommand: ((TextEditPanel.Command) -> Void)?
+    var onExpandTextEdit: (() -> Void)?
+    var onCloseCursorBar: (() -> Void)?
+    private var cursorBarLoaded = false
+    private let cursorBarView = UIView()
+    private var cursorBarButtons: [ActionBarButton] = []
+    private let cursorBarDivider = UIView()
+    private var cursorBarRepeatTimer: Timer?
+
+    /// Centered live text loupe shown during spacebar trackpad gliding (`… before | after …`).
+    private var cursorLoupeLoaded = false
+    private let cursorLoupeView = UIView()
+    private let cursorBeforeLabel = UILabel()
+    private let cursorAfterLabel = UILabel()
+    private let cursorCaretView = UIView()
+    private let cursorLoupeMask = CAGradientLayer()
 
     /// Smoothly hides the suggestion words, toggle, and chips while space-bar cursor scrolling is
-    /// active — keeping the subtle vertical dividers between slots visible — and fades them back in
-    /// once the finger lifts.
+    /// active — revealing the centered live text loupe — and fades them back in once the finger lifts.
     func setCursorMode(_ active: Bool, animated: Bool = true) {
         guard active != isCursorMode else { return }
         isCursorMode = active
         if active {
+            ensureCursorLoupe()
             endTouch()
             dismissBlockBanner(animated: false)
             labels.indices.forEach { finishMorph(slot: $0) }
+            cursorLoupeView.isHidden = false
+            bringSubviewToFront(cursorLoupeView)
+            setNeedsLayout()
+            layoutIfNeeded()
         }
         isUserInteractionEnabled = !active
         let reduceMotion = UIAccessibility.isReduceMotionEnabled
@@ -150,23 +172,235 @@ final class SuggestionStripView: UIView {
                 b.alpha = active ? 0 : (b.isEnabled ? 1 : 0.35)
                 b.transform = targetTransform
             }
+            if self.cursorBarLoaded {
+                self.cursorBarView.alpha = targetAlpha
+                self.cursorBarView.transform = targetTransform
+            }
             self.pasteControl?.alpha = targetAlpha
             self.pasteControl?.transform = targetTransform
             self.autoFillButton.alpha = targetAlpha
             self.autoFillButton.transform = targetTransform
+            for s in self.separators {
+                s.alpha = targetAlpha
+            }
+            if self.cursorLoupeLoaded {
+                self.cursorLoupeView.alpha = active ? 1 : 0
+            }
+        }
+        let completion: (Bool) -> Void = { _ in
+            if !self.isCursorMode && self.cursorLoupeLoaded {
+                self.cursorLoupeView.isHidden = true
+            }
         }
         guard animated else {
             clips.forEach { $0.layer.removeAllAnimations() }
             toggleButton.layer.removeAllAnimations()
             actionButtons.forEach { $0.layer.removeAllAnimations() }
+            if cursorBarLoaded { cursorBarView.layer.removeAllAnimations() }
             pasteControl?.layer.removeAllAnimations()
             autoFillButton.layer.removeAllAnimations()
+            separators.forEach { $0.layer.removeAllAnimations() }
+            if cursorLoupeLoaded { cursorLoupeView.layer.removeAllAnimations() }
             apply()
+            completion(true)
             return
         }
         UIView.animate(withDuration: active ? 0.16 : 0.22, delay: 0,
                        options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction],
-                       animations: apply)
+                       animations: apply, completion: completion)
+    }
+
+    /// Updates the centered live text loupe shown during spacebar trackpad gliding.
+    func updateCursorPreview(before: String, after: String) {
+        if !cursorLoupeLoaded { ensureCursorLoupe() }
+        // Show the current line around the caret; keep slices short for 120 Hz zero-jank updates.
+        let beforeLine = before.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        let afterLine = after.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let bSlice = beforeLine.count > 28 ? String(beforeLine.suffix(28)) : beforeLine
+        let aSlice = afterLine.count > 28 ? String(afterLine.prefix(28)) : afterLine
+        if cursorBeforeLabel.text != bSlice { cursorBeforeLabel.text = bSlice }
+        if cursorAfterLabel.text != aSlice { cursorAfterLabel.text = aSlice }
+    }
+
+    private func ensureCursorLoupe() {
+        guard !cursorLoupeLoaded else { return }
+        cursorLoupeLoaded = true
+        cursorLoupeView.isUserInteractionEnabled = false
+        cursorLoupeView.isHidden = true
+        cursorLoupeView.alpha = 0
+
+        cursorBeforeLabel.font = Self.fontRegular17
+        cursorBeforeLabel.textAlignment = .right
+        cursorBeforeLabel.lineBreakMode = .byClipping
+        cursorAfterLabel.font = Self.fontRegular17
+        cursorAfterLabel.textAlignment = .left
+        cursorAfterLabel.lineBreakMode = .byClipping
+        cursorCaretView.layer.cornerRadius = 1.25
+
+        cursorLoupeView.addSubview(cursorBeforeLabel)
+        cursorLoupeView.addSubview(cursorAfterLabel)
+        cursorLoupeView.addSubview(cursorCaretView)
+
+        cursorLoupeMask.startPoint = CGPoint(x: 0, y: 0.5)
+        cursorLoupeMask.endPoint = CGPoint(x: 1, y: 0.5)
+        cursorLoupeMask.colors = [
+            UIColor.clear.cgColor,
+            UIColor.black.cgColor,
+            UIColor.black.cgColor,
+            UIColor.clear.cgColor,
+        ]
+        cursorLoupeMask.locations = [0.0, 0.09, 0.91, 1.0]
+        cursorLoupeView.layer.mask = cursorLoupeMask
+        addSubview(cursorLoupeView)
+        applyCursorLoupeTheme()
+    }
+
+    private func applyCursorLoupeTheme() {
+        cursorBeforeLabel.textColor = theme.label
+        cursorAfterLabel.textColor = theme.label
+        cursorCaretView.backgroundColor = theme.accent
+    }
+
+    private func layoutCursorLoupe() {
+        guard cursorLoupeLoaded else { return }
+        cursorLoupeView.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLoupeMask.frame = cursorLoupeView.bounds
+        CATransaction.commit()
+        let midX = bounds.width / 2
+        let caretW: CGFloat = 2.5
+        let caretH = min(22, bounds.height - 12)
+        cursorCaretView.frame = CGRect(x: midX - caretW / 2, y: (bounds.height - caretH) / 2, width: caretW, height: caretH)
+        let pad: CGFloat = 12, gap: CGFloat = 2
+        let sideW = max(0, midX - pad - gap)
+        cursorBeforeLabel.frame = CGRect(x: pad, y: 0, width: sideW, height: bounds.height)
+        cursorAfterLabel.frame = CGRect(x: midX + gap, y: 0, width: sideW, height: bounds.height)
+    }
+
+    /// Shows or hides the compact inline cursor bar (`⇤ ← → ⇥ ⤢ ✕`) right inside the strip.
+    func setCursorBarVisible(_ visible: Bool) {
+        if visible {
+            ensureCursorBar()
+            dismissBlockBanner(animated: false)
+            if isShowingActions {
+                isShowingActions = false
+                actionButtons.forEach { $0.isHidden = true }
+                updateToggleIcon()
+            }
+            labels.indices.forEach { finishMorph(slot: $0) }
+        } else {
+            cursorBarRepeatTimer?.invalidate()
+            cursorBarRepeatTimer = nil
+        }
+        guard visible != isShowingCursorBar else { return }
+        isShowingCursorBar = visible
+        if cursorBarLoaded {
+            cursorBarView.isHidden = !visible
+            if visible { bringSubviewToFront(cursorBarView) }
+        }
+        let showingChip = isShowingPaste || isShowingAutoFill
+        labels.forEach { $0.isHidden = visible || isShowingActions || showingChip || isShowingBlockBanner }
+        pasteControl?.isHidden = visible || isShowingActions || !isShowingPaste || isShowingBlockBanner
+        autoFillButton.isHidden = visible || isShowingActions || !isShowingAutoFill || isShowingBlockBanner
+        if visible {
+            separators.forEach { $0.isHidden = true }
+        } else {
+            update(lastSuggestions, force: true)
+            updateChipsVisibility()
+        }
+        setNeedsLayout()
+    }
+
+    private func ensureCursorBar() {
+        guard !cursorBarLoaded else { return }
+        cursorBarLoaded = true
+        cursorBarView.isHidden = true
+        cursorBarDivider.isUserInteractionEnabled = false
+        cursorBarDivider.layer.cornerRadius = 0.5
+        cursorBarView.addSubview(cursorBarDivider)
+
+        enum Item {
+            case command(symbol: String, title: String, cmd: TextEditPanel.Command)
+            case expand
+            case close
+        }
+        let items: [Item] = [
+            .command(symbol: "arrow.left.to.line", title: String(localized: "Previous word"), cmd: .wordLeft),
+            .command(symbol: "arrow.left", title: String(localized: "Previous character"), cmd: .left),
+            .command(symbol: "arrow.right", title: String(localized: "Next character"), cmd: .right),
+            .command(symbol: "arrow.right.to.line", title: String(localized: "Next word"), cmd: .wordRight),
+            .expand,
+            .close,
+        ]
+        cursorBarButtons = items.map { item in
+            let b = ActionBarButton(type: .custom)
+            switch item {
+            case .command(let sym, let title, let cmd):
+                b.setImage(UIImage(systemName: sym, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)), for: .normal)
+                b.accessibilityLabel = title
+                b.addAction(UIAction { [weak self] _ in
+                    guard let self else { return }
+                    Feedback.click()
+                    self.onCursorCommand?(cmd)
+                    self.cursorBarRepeatTimer?.invalidate()
+                    self.cursorBarRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
+                        self?.cursorBarRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.065, repeats: true) { [weak self] _ in
+                            self?.onCursorCommand?(cmd)
+                            Feedback.cursorTick(minInterval: 0.06)
+                        }
+                    }
+                }, for: .touchDown)
+                b.addAction(UIAction { [weak self] _ in
+                    self?.cursorBarRepeatTimer?.invalidate()
+                    self?.cursorBarRepeatTimer = nil
+                }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
+            case .expand:
+                b.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)), for: .normal)
+                b.accessibilityLabel = String(localized: "More text editing tools")
+                b.addAction(UIAction { [weak self] _ in
+                    Feedback.click()
+                    self?.onExpandTextEdit?()
+                }, for: .touchUpInside)
+            case .close:
+                b.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)), for: .normal)
+                b.accessibilityLabel = String(localized: "Close")
+                b.addAction(UIAction { [weak self] _ in
+                    Feedback.click()
+                    self?.onCloseCursorBar?()
+                }, for: .touchUpInside)
+            }
+            b.apply(theme: theme)
+            cursorBarView.addSubview(b)
+            return b
+        }
+        addSubview(cursorBarView)
+        applyCursorBarTheme()
+    }
+
+    private func applyCursorBarTheme() {
+        cursorBarDivider.backgroundColor = theme.label.withAlphaComponent(0.12)
+        cursorBarButtons.forEach { $0.apply(theme: theme) }
+    }
+
+    private func layoutCursorBar() {
+        guard cursorBarLoaded else { return }
+        cursorBarView.frame = bounds
+        let m = Self.actionMargin
+        let usable = max(0, bounds.width - 2 * m)
+        let divGap: CGFloat = 10
+        let count = cursorBarButtons.count
+        guard count == 6 else { return }
+        let bw = (usable - divGap) / CGFloat(count)
+        for i in 0..<4 {
+            cursorBarButtons[i].frame = CGRect(x: m + CGFloat(i) * bw, y: 0, width: bw, height: bounds.height)
+        }
+        let divX = m + 4 * bw + divGap / 2
+        let divH = min(22, bounds.height - 12)
+        cursorBarDivider.frame = CGRect(x: divX - 0.5, y: (bounds.height - divH) / 2, width: 1, height: divH)
+        for i in 4..<6 {
+            cursorBarButtons[i].frame = CGRect(x: m + CGFloat(i) * bw + divGap, y: 0, width: bw, height: bounds.height)
+        }
     }
 
     override init(frame: CGRect) {
@@ -213,7 +447,7 @@ final class SuggestionStripView: UIView {
     /// typed it always shows (a long left suggestion moves right for it); while typing it steps
     /// aside when the left word needs the room, so the typed word never moves.
     private var showsToggle: Bool {
-        !isCursorMode && !isShowingBlockBanner && (isShowingActions || (showsActionToggle && (!isComposing || !leftWordOverlapsToggle)))
+        !isCursorMode && !isShowingBlockBanner && !isShowingCursorBar && (isShowingActions || (showsActionToggle && (!isComposing || !leftWordOverlapsToggle)))
     }
     /// The left suggestion moves right to make room for the › (before a word is typed).
     private var leftSlotMakesRoom: Bool {
@@ -280,6 +514,8 @@ final class SuggestionStripView: UIView {
             s.frame = CGRect(x: CGFloat(i + 1) * bounds.width / 3 - 0.5, y: (bounds.height - h) / 2, width: 1, height: h)
         }
         layoutBlockBanner()
+        layoutCursorBar()
+        layoutCursorLoupe()
     }
 
     private var lastSuggestions = SuggestedWords.empty
@@ -409,8 +645,8 @@ final class SuggestionStripView: UIView {
         }
         updateToggleForLeftWord(composing: !s.isPrediction && !s.typedWord.isEmpty)
         let showingChip = isShowingPaste || isShowingAutoFill
-        separators[0].isHidden = isShowingActions || showingChip || slots[0] == nil || slots[1] == nil
-        separators[1].isHidden = isShowingActions || showingChip || slots[1] == nil || slots[2] == nil
+        separators[0].isHidden = isShowingActions || isShowingCursorBar || showingChip || slots[0] == nil || slots[1] == nil
+        separators[1].isHidden = isShowingActions || isShowingCursorBar || showingChip || slots[1] == nil || slots[2] == nil
     }
 
     /// Only the letters that change are animated: the beginning both words share stays still,
@@ -423,8 +659,8 @@ final class SuggestionStripView: UIView {
         finishMorph(slot: i)
         l.text = text
         placeLabel(i)
-        // The action row, a chip, or cursor-scroll mode hides the slots: no morph copies needed.
-        guard !isCursorMode, !isShowingActions, !isShowingPaste, !isShowingAutoFill, !UIAccessibility.isReduceMotionEnabled, l.bounds.width > 0,
+        // The action row, cursor bar, a chip, or cursor-scroll mode hides the slots: no morph copies needed.
+        guard !isCursorMode, !isShowingActions, !isShowingCursorBar, !isShowingPaste, !isShowingAutoFill, !UIAccessibility.isReduceMotionEnabled, l.bounds.width > 0,
               old?.isEmpty == false || text?.isEmpty == false else { return }
 
         let font = l.font!, w = l.bounds.width, h = l.bounds.height
@@ -610,6 +846,7 @@ final class SuggestionStripView: UIView {
     func setActionsVisible(_ visible: Bool) {
         if visible {
             dismissBlockBanner()
+            if isShowingCursorBar { setCursorBarVisible(false) }
             if !actionButtonsLoaded { rebuildActionButtons() }
         }
         if visible && !isShowingActions { onActionsShown?() }
@@ -723,7 +960,7 @@ final class SuggestionStripView: UIView {
     }
 
     private func updateChipsVisibility() {
-        guard !isShowingActions, !isShowingBlockBanner else { return }
+        guard !isShowingActions, !isShowingBlockBanner, !isShowingCursorBar else { return }
         let showingChip = isShowingPaste || isShowingAutoFill
         if showingChip { labels.indices.forEach { finishMorph(slot: $0) } }
         pasteControl?.isHidden = !isShowingPaste
@@ -773,6 +1010,8 @@ final class SuggestionStripView: UIView {
         toggleButton.tintColor = theme.secondaryLabel
         actionButtons.forEach { $0.apply(theme: theme) }
         if blockBannerLoaded { applyBlockBannerTheme() }
+        if cursorBarLoaded { applyCursorBarTheme() }
+        if cursorLoupeLoaded { applyCursorLoupeTheme() }
         // Recolour the words on screen (light/dark switching while the keyboard is open).
         if !isShowingBlockBanner { update(lastSuggestions, force: true) }
     }
@@ -786,7 +1025,7 @@ final class SuggestionStripView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if swipeStart == nil, let t = touches.first { swipeStart = (t, t.location(in: self)) }
-        guard !isShowingBlockBanner, !isShowingPaste, !isShowingAutoFill, !isShowingActions,
+        guard !isShowingBlockBanner, !isShowingCursorBar, !isShowingPaste, !isShowingAutoFill, !isShowingActions,
               activeTouch == nil, let t = touches.first,
               t.location(in: self).x >= slotsX else { return }
         let slot = min(max(Int(t.location(in: self).x / (bounds.width / 3)), 0), 2)
@@ -1085,6 +1324,7 @@ final class SuggestionStripView: UIView {
             case .none: break
             }
             var out: [Any] = []
+            if isShowingCursorBar { return cursorBarButtons }
             if showsToggle { out.append(toggleButton) }
             if isShowingActions { return out + actionButtons }
             if isShowingPaste || isShowingAutoFill {

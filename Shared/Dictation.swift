@@ -14,6 +14,52 @@ enum Dictation {
         case preparedBuild = "dictationPreparedBuild"
         case loadInProgress = "dictationLoadInProgress"
         case interruptedLoads = "dictationInterruptedLoads"
+        case autoStopSilence = "dictationAutoStopSilence"
+        case preferPersonalWords = "dictationPreferPersonalWords"
+        case soundFeedback = "dictationSoundFeedback"
+    }
+
+    /// Automatic stop after a pause in speech during dictation.
+    enum AutoStopSilence: String, CaseIterable, Identifiable {
+        case off, short, normal, long
+
+        var id: String { rawValue }
+
+        /// Seconds of silence after speech before stopping automatically (nil when off).
+        var seconds: Double? {
+            switch self {
+            case .off: nil
+            case .short: 1.2
+            case .normal: 1.8
+            case .long: 2.8
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .off: String(localized: "Off")
+            case .short: String(localized: "Short (1.2 s)")
+            case .normal: String(localized: "Normal (1.8 s)")
+            case .long: String(localized: "Long (2.8 s)")
+            }
+        }
+    }
+
+    static var autoStopSilence: AutoStopSilence {
+        get { AutoStopSilence(rawValue: defaults.string(forKey: Key.autoStopSilence.rawValue) ?? "") ?? .normal }
+        set { defaults.set(newValue.rawValue, forKey: Key.autoStopSilence.rawValue) }
+    }
+
+    /// Prefer words and names from the user's personal dictionary when transcribing.
+    static var preferPersonalWords: Bool {
+        get { defaults.object(forKey: Key.preferPersonalWords.rawValue) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.preferPersonalWords.rawValue) }
+    }
+
+    /// Play subtle start/stop sounds for voice input (in addition to haptics).
+    static var soundFeedback: Bool {
+        get { defaults.bool(forKey: Key.soundFeedback.rawValue) }
+        set { defaults.set(newValue, forKey: Key.soundFeedback.rawValue) }
     }
 
     /// Set while the keyboard loads the speech model. Still set when the next load starts means

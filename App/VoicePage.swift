@@ -9,6 +9,9 @@ struct VoicePage: View {
     @State private var testText = ""
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Dictation.Key.palette.rawValue, store: KeyboardSettings.defaults) private var palette = Dictation.Palette.rainbow
+    @AppStorage(Dictation.Key.autoStopSilence.rawValue, store: KeyboardSettings.defaults) private var autoStopSilence = Dictation.AutoStopSilence.normal
+    @AppStorage(Dictation.Key.preferPersonalWords.rawValue, store: KeyboardSettings.defaults) private var preferPersonalWords = true
+    @AppStorage(Dictation.Key.soundFeedback.rawValue, store: KeyboardSettings.defaults) private var soundFeedback = false
 
     private var anyReady: Bool { Dictation.Model.allCases.contains { service.status(of: $0) == .ready } }
 
@@ -71,6 +74,19 @@ struct VoicePage: View {
                 } header: {
                     Text("Try It Out")
                 }
+            }
+            Section {
+                Picker("Stop on silence", selection: $autoStopSilence) {
+                    ForEach(Dictation.AutoStopSilence.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                Toggle("Prefer personal words", isOn: $preferPersonalWords)
+                Toggle("Start & stop sounds", isOn: $soundFeedback)
+            } header: {
+                Text("Behavior")
+            } footer: {
+                Text("Automatically stops recording after a pause in speech, and restores names and custom terms from your personal dictionary.")
             }
             Section("Colors") {
                 ForEach(Dictation.Palette.allCases) { p in

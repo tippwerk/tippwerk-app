@@ -18,6 +18,8 @@ final class KeyboardDictation {
         case recording
         /// Loudness of the latest chunk, 0…1 (for the panel's animation).
         case level(Float)
+        /// Progress (0…1) of the automatic silence-stop countdown; 0 when speaking or waiting.
+        case silenceProgress(Float)
         case transcribing(loading: ModelLoad?)
         case done(String)
         case failed(String, Recovery?)
@@ -56,6 +58,14 @@ final class KeyboardDictation {
     private var minDB: Float = 0, maxDB: Float = -100
     /// Background noise estimate: follows quiet chunks at once, louder ones only slowly.
     private var noiseFloor: Float?
+    /// Automatic silence detection (sample-accurate at 16 kHz).
+    private var autoStopSilenceSeconds: Double?
+    private var hasHeardSpeech = false
+    private var speechSamples = 0
+    private var silenceSamples = 0
+    private var idleSamples = 0
+    private var autoStoppedOnSilence = false
+    private var lastSilenceProgress: Float = 0
     private weak var hostView: UIView?
     private var startWatchdog: Timer?
     private var retriedCaptureOnce = false
@@ -72,6 +82,13 @@ final class KeyboardDictation {
         resampler = nil
         pending = nil
         noiseFloor = nil
+        autoStopSilenceSeconds = Dictation.autoStopSilence.seconds
+        hasHeardSpeech = false
+        speechSamples = 0
+        silenceSamples = 0
+        idleSamples = 0
+        autoStoppedOnSilence = false
+        lastSilenceProgress = 0
         minDB = 0
         maxDB = -100
         retriedCaptureOnce = false
@@ -165,12 +182,17 @@ final class KeyboardDictation {
         case .samples(let chunk):
             guard recording else { return }
             if resampler == nil { resampler = Resampler(from: sampleRate) }
+            let addedCount: Int
             if samples.count < Self.maxSamples {
-                samples.append(contentsOf: resampler?.convert(chunk) ?? [])
+                let converted = resampler?.convert(chunk) ?? []
+                addedCount = converted.count
+                samples.append(contentsOf: converted)
                 if samples.count >= Self.maxSamples {
                     Dictation.log("keyboard recording limit reached")
                     stop()
                 }
+            } else {
+                addedCount = 0
             }
             SpeechModel.shared.noteUse()
             let db = Self.decibels(chunk)
@@ -179,6 +201,7 @@ final class KeyboardDictation {
             noiseFloor = floor + min(db - floor, 0.3)
             // 0 near the background noise, 1 about 30 dB above it.
             onEvent?(.level(db < -65 ? 0 : min(max((db - floor - 4) / 26, 0), 1)))
+            updateSilenceDetection(db: db, floor: floor, addedSamples: addedCount)
         case .stopped:
             startWatchdog?.invalidate()
             startWatchdog = nil
@@ -204,6 +227,64 @@ final class KeyboardDictation {
         }
     }
 
+    /// Sample-accurate silence detection built on top of the adaptive `noiseFloor` estimate.
+    /// Waits for >= 0.30 s of speech before arming, shows countdown progress after 0.45 s of
+    /// silence, and stops automatically once `autoStopSilenceSeconds` is reached (or after 8 s
+    /// if no speech is detected at all).
+    private func updateSilenceDetection(db: Float, floor: Float, addedSamples: Int) {
+        guard let limitSec = autoStopSilenceSeconds, addedSamples > 0, !autoStoppedOnSilence else { return }
+        // Ignore the first ~250 ms while WebKit mic AGC settles so mic-open pops don't arm speech.
+        guard samples.count > 4_000 else { return }
+        let isSpeech = db > -55 && (db - floor) > 7.0
+        if !hasHeardSpeech {
+            if isSpeech {
+                speechSamples += addedSamples
+                if speechSamples >= Int(0.30 * 16_000) {
+                    hasHeardSpeech = true
+                    silenceSamples = 0
+                }
+            } else {
+                // Allow brief dips without losing speech onset, otherwise reset slowly.
+                speechSamples = max(0, speechSamples - addedSamples / 2)
+                idleSamples += addedSamples
+                if idleSamples >= Int(8.0 * 16_000) {
+                    Dictation.log("keyboard auto-stop: no speech for 8s")
+                    autoStoppedOnSilence = true
+                    Feedback.voiceStop(playSound: Dictation.soundFeedback)
+                    stop()
+                }
+            }
+            return
+        }
+
+        if isSpeech {
+            silenceSamples = 0
+            if lastSilenceProgress > 0 {
+                lastSilenceProgress = 0
+                onEvent?(.silenceProgress(0))
+            }
+            return
+        }
+
+        silenceSamples += addedSamples
+        let silenceSec = Double(silenceSamples) / 16_000.0
+        let leadIn = 0.45
+        if silenceSec >= limitSec {
+            autoStoppedOnSilence = true
+            lastSilenceProgress = 1
+            onEvent?(.silenceProgress(1))
+            Dictation.log(String(format: "keyboard auto-stop after %.2f s silence", silenceSec))
+            Feedback.voiceStop(playSound: Dictation.soundFeedback)
+            stop()
+        } else if silenceSec > leadIn {
+            let p = Float(min(max((silenceSec - leadIn) / max(0.2, limitSec - leadIn), 0), 1))
+            if abs(p - lastSilenceProgress) >= 0.02 {
+                lastSilenceProgress = p
+                onEvent?(.silenceProgress(p))
+            }
+        }
+    }
+
     private func finish(job current: Int) {
         guard recording else { return }
         recording = false
@@ -213,9 +294,19 @@ final class KeyboardDictation {
         audio.append(contentsOf: resampler?.flush() ?? [])
         resampler = nil
         if audio.count > Self.maxSamples { audio.removeLast(audio.count - Self.maxSamples) }
+        // When auto-stopped on silence, trim excess trailing silence (keep 0.35 s tail so final
+        // consonants are preserved while speeding up transcription and avoiding end hallucinations).
+        if autoStoppedOnSilence && hasHeardSpeech {
+            let keepTail = Int(0.35 * 16_000)
+            let trim = max(0, silenceSamples - keepTail)
+            if trim > 0 && audio.count > trim + Int(0.30 * 16_000) {
+                audio.removeLast(trim)
+            }
+        }
+        let noSpeechAtAll = autoStoppedOnSilence && !hasHeardSpeech
         Dictation.log("keyboard stopped: \(String(format: "%.1f", Double(audio.count) / 16_000)) s, level \(String(format: "%.0f…%.0f dB", minDB, maxDB))")
         minDB = 0; maxDB = -100
-        guard Double(audio.count) / 16_000 > 0.25 else {
+        guard !noSpeechAtAll, Double(audio.count) / 16_000 > 0.25 else {
             onEvent?(.done(""))
             return
         }
