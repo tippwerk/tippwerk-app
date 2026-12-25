@@ -134,12 +134,22 @@ final class SuggestionStripView: UIView {
     private var cursorBarRepeatTimer: Timer?
 
     /// Centered live text loupe shown during spacebar trackpad gliding (`… before | after …`).
+    /// Uses one continuous text label anchored at the exact pixel width of `before` plus sub-pixel
+    /// translation from the thumb's fractional glide progress so scrolling is 120 Hz and jump-free.
     private var cursorLoupeLoaded = false
     private let cursorLoupeView = UIView()
-    private let cursorBeforeLabel = UILabel()
-    private let cursorAfterLabel = UILabel()
+    private let cursorTextLabel = UILabel()
     private let cursorCaretView = UIView()
     private let cursorLoupeMask = CAGradientLayer()
+    private var loupeBeforeWidth: CGFloat = 0
+    private var loupeTotalWidth: CGFloat = 0
+    private var loupePrevCharWidth: CGFloat = 0
+    private var loupeNextCharWidth: CGFloat = 0
+    private var loupeHasBefore = false
+    private var loupeHasAfter = false
+    private var loupeGlideFraction: CGFloat = 0
+    private var loupeLastBefore = ""
+    private var loupeLastAfter = ""
 
     /// Smoothly hides the suggestion words, toggle, and chips while space-bar cursor scrolling is
     /// active — revealing the centered live text loupe — and fades them back in once the finger lifts.
@@ -211,15 +221,85 @@ final class SuggestionStripView: UIView {
     }
 
     /// Updates the centered live text loupe shown during spacebar trackpad gliding.
-    func updateCursorPreview(before: String, after: String) {
+    func updateCursorPreview(before: String, after: String, fraction: CGFloat = 0, animated: Bool = false) {
         if !cursorLoupeLoaded { ensureCursorLoupe() }
-        // Show the current line around the caret; keep slices short for 120 Hz zero-jank updates.
+        // Current line around the caret (36 chars each side easily covers full iPhone width).
         let beforeLine = before.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? ""
         let afterLine = after.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let bSlice = beforeLine.count > 28 ? String(beforeLine.suffix(28)) : beforeLine
-        let aSlice = afterLine.count > 28 ? String(afterLine.prefix(28)) : afterLine
-        if cursorBeforeLabel.text != bSlice { cursorBeforeLabel.text = bSlice }
-        if cursorAfterLabel.text != aSlice { cursorAfterLabel.text = aSlice }
+        let bSlice = beforeLine.count > 36 ? String(beforeLine.suffix(36)) : beforeLine
+        let aSlice = afterLine.count > 36 ? String(afterLine.prefix(36)) : afterLine
+
+        let textChanged = bSlice != loupeLastBefore || aSlice != loupeLastAfter
+        if textChanged {
+            loupeLastBefore = bSlice
+            loupeLastAfter = aSlice
+            loupeHasBefore = !bSlice.isEmpty
+            loupeHasAfter = !aSlice.isEmpty
+            let full = bSlice + aSlice
+            let attrs: [NSAttributedString.Key: Any] = [.font: Self.fontRegular17]
+            let beforeW = bSlice.isEmpty ? 0 : (bSlice as NSString).size(withAttributes: attrs).width
+            let totalW = full.isEmpty ? 0 : (full as NSString).size(withAttributes: attrs).width
+            let prevW: CGFloat
+            if bSlice.isEmpty {
+                prevW = 0
+            } else {
+                let withoutLast = String(bSlice.dropLast())
+                let withoutLastW = withoutLast.isEmpty ? 0 : (withoutLast as NSString).size(withAttributes: attrs).width
+                prevW = max(1, beforeW - withoutLastW)
+            }
+            let nextW: CGFloat
+            if let firstAfter = aSlice.first {
+                let withNext = bSlice + String(firstAfter)
+                let withNextW = (withNext as NSString).size(withAttributes: attrs).width
+                nextW = max(1, withNextW - beforeW)
+            } else {
+                nextW = 0
+            }
+            loupeBeforeWidth = beforeW
+            loupeTotalWidth = totalW
+            loupePrevCharWidth = prevW
+            loupeNextCharWidth = nextW
+            cursorTextLabel.text = full
+        }
+
+        loupeGlideFraction = min(max(fraction, -1), 1)
+        cursorTextLabel.layer.removeAllAnimations()
+        if animated && textChanged && !UIAccessibility.isReduceMotionEnabled {
+            UIView.transition(with: cursorTextLabel, duration: 0.08,
+                              options: [.transitionCrossDissolve, .beginFromCurrentState, .allowUserInteraction]) {
+                self.positionCursorTextLabel()
+            }
+        } else {
+            positionCursorTextLabel()
+        }
+    }
+
+    /// Smoothly translates the text tape by the thumb's sub-character glide progress (-1…+1)
+    /// without re-measuring text or touching layout, achieving continuous 120 Hz scrolling.
+    func updateCursorGlideFraction(_ fraction: CGFloat) {
+        guard cursorLoupeLoaded else { return }
+        loupeGlideFraction = min(max(fraction, -1), 1)
+        let tx = loupeSubPixelOffset(for: loupeGlideFraction)
+        cursorTextLabel.transform = CGAffineTransform(translationX: tx, y: 0)
+    }
+
+    private func loupeSubPixelOffset(for frac: CGFloat) -> CGFloat {
+        if frac > 0, loupeHasAfter {
+            return -frac * loupeNextCharWidth
+        } else if frac < 0, loupeHasBefore {
+            return -frac * loupePrevCharWidth
+        }
+        return 0
+    }
+
+    private func positionCursorTextLabel() {
+        let midX = bounds.width / 2
+        let w = ceil(loupeTotalWidth) + 2
+        // Set bounds/center instead of frame while a transform may be active.
+        cursorTextLabel.transform = .identity
+        cursorTextLabel.frame = CGRect(x: midX - loupeBeforeWidth, y: 0, width: w, height: bounds.height)
+        let tx = loupeSubPixelOffset(for: loupeGlideFraction)
+        cursorTextLabel.transform = CGAffineTransform(translationX: tx, y: 0)
     }
 
     private func ensureCursorLoupe() {
@@ -228,17 +308,14 @@ final class SuggestionStripView: UIView {
         cursorLoupeView.isUserInteractionEnabled = false
         cursorLoupeView.isHidden = true
         cursorLoupeView.alpha = 0
+        cursorLoupeView.clipsToBounds = true
 
-        cursorBeforeLabel.font = Self.fontRegular17
-        cursorBeforeLabel.textAlignment = .right
-        cursorBeforeLabel.lineBreakMode = .byClipping
-        cursorAfterLabel.font = Self.fontRegular17
-        cursorAfterLabel.textAlignment = .left
-        cursorAfterLabel.lineBreakMode = .byClipping
+        cursorTextLabel.font = Self.fontRegular17
+        cursorTextLabel.textAlignment = .left
+        cursorTextLabel.lineBreakMode = .byClipping
         cursorCaretView.layer.cornerRadius = 1.25
 
-        cursorLoupeView.addSubview(cursorBeforeLabel)
-        cursorLoupeView.addSubview(cursorAfterLabel)
+        cursorLoupeView.addSubview(cursorTextLabel)
         cursorLoupeView.addSubview(cursorCaretView)
 
         cursorLoupeMask.startPoint = CGPoint(x: 0, y: 0.5)
@@ -249,15 +326,14 @@ final class SuggestionStripView: UIView {
             UIColor.black.cgColor,
             UIColor.clear.cgColor,
         ]
-        cursorLoupeMask.locations = [0.0, 0.09, 0.91, 1.0]
+        cursorLoupeMask.locations = [0.0, 0.10, 0.90, 1.0]
         cursorLoupeView.layer.mask = cursorLoupeMask
         addSubview(cursorLoupeView)
         applyCursorLoupeTheme()
     }
 
     private func applyCursorLoupeTheme() {
-        cursorBeforeLabel.textColor = theme.label
-        cursorAfterLabel.textColor = theme.label
+        cursorTextLabel.textColor = theme.label
         cursorCaretView.backgroundColor = theme.accent
     }
 
@@ -269,13 +345,10 @@ final class SuggestionStripView: UIView {
         cursorLoupeMask.frame = cursorLoupeView.bounds
         CATransaction.commit()
         let midX = bounds.width / 2
-        let caretW: CGFloat = 2.5
+        let caretW: CGFloat = 2.2
         let caretH = min(22, bounds.height - 12)
         cursorCaretView.frame = CGRect(x: midX - caretW / 2, y: (bounds.height - caretH) / 2, width: caretW, height: caretH)
-        let pad: CGFloat = 12, gap: CGFloat = 2
-        let sideW = max(0, midX - pad - gap)
-        cursorBeforeLabel.frame = CGRect(x: pad, y: 0, width: sideW, height: bounds.height)
-        cursorAfterLabel.frame = CGRect(x: midX + gap, y: 0, width: sideW, height: bounds.height)
+        positionCursorTextLabel()
     }
 
     /// Shows or hides the compact inline cursor bar (`⇤ ← → ⇥ ⤢ ✕`) right inside the strip.
