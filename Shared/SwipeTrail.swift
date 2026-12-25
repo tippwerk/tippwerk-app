@@ -20,7 +20,8 @@ enum SwipeTrail {
     static let unlimitedSliderValue: Double = maxLength + step
 
     private static let minSampleSpacing: CGFloat = 3.0
-    private static let maxDecimatedSamples = 110
+    /// Caps smoothed vertices on unlimited trails so extreme swipes stay fast without shifting spacing.
+    private static let maxUnlimitedSmoothedPoints = 260
 
     /// Slices `points` (ordered oldest -> newest) from the thumb backwards so the total arc length
     /// does not exceed `maxLength`, linearly interpolating the exact tail endpoint so it glides
@@ -55,12 +56,25 @@ enum SwipeTrail {
 
     /// Returns a filled non-zero-winding `CGPath` forming the exact variable-radius envelope of the
     /// swipe trail (thickest at `rawPoints.last`, tapering smoothly toward the tail).
+    ///
+    /// Decimation and Chaikin smoothing run *before* arc-length trimming, anchored to the fixed
+    /// gesture start `rawPoints[0]` with constant `minSampleSpacing`. That keeps every interior
+    /// vertex stationary in screen space as the trail grows past `maxLength` — eliminating the
+    /// whole-curve jitter/twitching that occurs when decimation re-phases from a moving tail.
     static func path(from rawPoints: [CGPoint], maxLength: CGFloat?) -> CGPath {
-        let trimmed = trimmedPoints(from: rawPoints, maxLength: maxLength)
         let path = CGMutablePath()
-        guard let head = trimmed.last else { return path }
+        guard let head = rawPoints.last else { return path }
 
-        let points = smooth(decimate(trimmed))
+        let decimated = decimateStable(rawPoints)
+        let smoothed = smooth(decimated)
+        let points: [CGPoint]
+        if let maxLength, maxLength > 0 {
+            points = trimmedPoints(from: smoothed, maxLength: maxLength)
+        } else if smoothed.count > maxUnlimitedSmoothedPoints {
+            points = Array(smoothed.suffix(maxUnlimitedSmoothedPoints))
+        } else {
+            points = smoothed
+        }
         guard points.count > 1 else {
             addCircle(to: path, center: head, radius: headRadius)
             return path
@@ -126,38 +140,30 @@ enum SwipeTrail {
         path.closeSubpath()
     }
 
-    /// Removes sub-pixel touch jitter and bounds sample count for long/unlimited trails while
-    /// keeping the exact tail and thumb endpoints.
-    private static func decimate(_ points: [CGPoint]) -> [CGPoint] {
+    /// Removes sub-pixel touch jitter using a fixed spacing anchored to `points[0]` so previously
+    /// accepted vertices never shift as new touch samples arrive.
+    static func decimateStable(_ points: [CGPoint]) -> [CGPoint] {
         guard points.count > 2 else { return points }
-        var totalLen: CGFloat = 0
-        for i in 1..<points.count {
-            totalLen += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-        }
-        guard totalLen >= 0.5 else { return [points[points.count - 1]] }
-        let spacing = max(minSampleSpacing, totalLen / CGFloat(maxDecimatedSamples))
         var out: [CGPoint] = []
-        out.reserveCapacity(min(points.count, maxDecimatedSamples + 2))
+        out.reserveCapacity(min(points.count, 256))
         var last = points[0]
         out.append(last)
         for i in 1..<(points.count - 1) {
             let p = points[i]
-            if hypot(p.x - last.x, p.y - last.y) >= spacing {
+            if hypot(p.x - last.x, p.y - last.y) >= minSampleSpacing {
                 out.append(p)
                 last = p
             }
         }
         let head = points[points.count - 1]
-        if out.count > 1, hypot(head.x - last.x, head.y - last.y) < spacing * 0.35 {
-            out[out.count - 1] = head
-        } else {
+        if hypot(head.x - last.x, head.y - last.y) >= 0.25 {
             out.append(head)
         }
         return out
     }
 
     /// One endpoint-preserving Chaikin corner-cutting pass for fluid curves without faceting.
-    private static func smooth(_ points: [CGPoint]) -> [CGPoint] {
+    static func smooth(_ points: [CGPoint]) -> [CGPoint] {
         guard points.count >= 3 else { return points }
         var out: [CGPoint] = []
         out.reserveCapacity(points.count * 2)

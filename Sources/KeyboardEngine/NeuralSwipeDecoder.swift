@@ -632,6 +632,84 @@ public final class NeuralSwipeDecoder {
         }
     }
 
+    /// Scores a small dynamic list of words (personal dictionary + session-recent words) directly
+    /// with exact 1D CTC forward scoring over `encoded`, taking < 0.1 ms with zero trie allocation
+    /// and never invalidating the persistent mmapped `.ktrie` disk cache of the main dictionary!
+    func decodeWords(encoded: EncodedSwipe, words: [(word: String, freq: UInt8)],
+                     weightForLocale: Float = 1.0, maxResults: Int = 8) -> [RawSuggestion] {
+        guard !words.isEmpty else { return [] }
+        let charToIdx = encoded.layout.charToIdx
+        let sIdx = charToIdx["s"]
+        let T = Self.tSteps
+        let stride = encoded.stride
+        let lp = encoded.logProbs
+        let negInf: Float = -1e30
+
+        var scored: [(word: String, score: Float)] = []
+        scored.reserveCapacity(min(words.count, maxResults * 2))
+
+        for item in words {
+            var seq: [UInt8] = []
+            seq.reserveCapacity(item.word.count)
+            var ok = true
+            for ch in item.word.lowercased() {
+                if let k = charToIdx[ch] {
+                    seq.append(k)
+                } else if ch == "ß", let sIdx {
+                    seq.append(sIdx)
+                } else {
+                    let folded = String(ch).folding(options: [.diacriticInsensitive], locale: nil)
+                    if let f = folded.first, let k = charToIdx[f] {
+                        seq.append(k)
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            let L = seq.count
+            guard ok, L >= 2, L <= T else { continue }
+
+            let S = 2 * L + 1
+            var prev = [Float](repeating: negInf, count: S)
+            var curr = [Float](repeating: negInf, count: S)
+            prev[0] = lp[0]
+            prev[1] = lp[1 + Int(seq[0])]
+
+            for t in 1..<T {
+                let row = t * stride
+                let lpBlank = lp[row]
+                curr[0] = prev[0] + lpBlank
+                for s in 1..<S {
+                    if (s & 1) == 0 {
+                        curr[s] = Self.logAddExp(prev[s], prev[s - 1]) + lpBlank
+                    } else {
+                        let i = s >> 1
+                        var acc = Self.logAddExp(prev[s], prev[s - 1])
+                        if i > 0 && seq[i] != seq[i - 1] {
+                            acc = Self.logAddExp(acc, prev[s - 2])
+                        }
+                        curr[s] = acc + lp[row + 1 + Int(seq[i])]
+                    }
+                }
+                swap(&prev, &curr)
+            }
+
+            let ctcLP = Self.logAddExp(prev[S - 1], prev[S - 2])
+            guard ctcLP > -40.0 else { continue }
+            let freqPrior = (Float(item.freq) / 255.0) * 5.2
+            let combined = (ctcLP + freqPrior) * weightForLocale
+            scored.append((item.word, combined))
+        }
+
+        scored.sort { $0.score > $1.score }
+        return scored.prefix(maxResults).map {
+            let clamped = min(max($0.score, -100), 100)
+            return RawSuggestion(word: $0.word, score: Int32((clamped * 100_000).rounded()),
+                                 kindAndFlags: SuggestionKind.correction)
+        }
+    }
+
     /// Common German function words excluded as Part 1 of a compound swipe (prevents joining
     /// two ordinary words like "ichbin" or "dasist" when a space was missed).
     private static let germanCompoundStopwords: Set<String> = [

@@ -217,6 +217,14 @@ DIALOG_SOURCES: Dict[str, List[DatasetSource]] = {
                       None, 0.0, 0.0, kind="lines", lang_key="tsv3", max_epochs=4.0, val_per_mille=10,
                       eval_source=True, min_chars=2),
     ],
+    "en": [
+        DatasetSource("subs", "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/en.txt.gz", None,
+                      0.0, 0.0, kind="lines", lang_key="subs", max_epochs=2.0, parallel=4, val_per_mille=5,
+                      eval_source=True, min_chars=2, sample_per_mille=200, max_lines=4),
+        DatasetSource("tatoeba", "https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2",
+                      None, 0.0, 0.0, kind="lines", lang_key="tsv3", max_epochs=4.0, val_per_mille=10,
+                      eval_source=True, min_chars=2),
+    ],
 }
 TYPO_KEYS = ("typo", "typomix", "typopart", "typoreal")
 MIX_KEYS = ("typomix", "typopart", "typoreal")  # with key mixes

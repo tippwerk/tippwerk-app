@@ -524,20 +524,31 @@ public final class Suggester {
     /// reusing a single CoreML forward pass across all dictionaries.
     private func neuralGestureScored(neural: NeuralSwipeDecoder, encoded: NeuralSwipeDecoder.EncodedSwipe,
                                      primary: LatinDictionary, secondaryActive: Bool) -> [RawSuggestion] {
-        var extraCombined = supplementSwipeWords
-        if !personalSwipeWords.isEmpty { extraCombined += personalSwipeWords }
-        if !recentWords.isEmpty {
-            let existing = Set(extraCombined.map { $0.word.lowercased() })
-            for w in recentWords where !existing.contains(w.lowercased()) {
-                extraCombined.append((word: w, freq: UInt8(190)))
-            }
-        }
+        // Keep `extraWords` strictly to static `supplementSwipeWords` (empty in prod) so `primary`
+        // ALWAYS hits its 0.2 ms persistent mmapped `.ktrie` disk cache!
         let supCheck: ((String) -> Bool)? = supplement.map { sup in { sup.isValidWord($0) } }
         var primaryRaw = neural.decode(encoded: encoded, dict: primary, weightForLocale: 1.0,
-                                       extraWords: extraCombined,
+                                       extraWords: supplementSwipeWords,
                                        extraWordsURL: supplementSwipeURL,
                                        allowGermanCompounds: true,
                                        supplementCheck: supCheck)
+        // Score personal dictionary + session-recent words in < 0.1 ms with exact CTC forward
+        // scoring, without touching or invalidating the 95k-word main trie cache.
+        if !personalSwipeWords.isEmpty || !recentWords.isEmpty {
+            var dynamicWords = personalSwipeWords
+            if !recentWords.isEmpty {
+                let existing = Set(dynamicWords.map { $0.word.lowercased() })
+                for w in recentWords where !existing.contains(w.lowercased()) {
+                    dynamicWords.append((word: w, freq: UInt8(190)))
+                }
+            }
+            let dynBoost: Int64 = 120_000
+            for r in neural.decodeWords(encoded: encoded, words: dynamicWords, weightForLocale: 1.0) {
+                primaryRaw.append(RawSuggestion(word: r.word,
+                                                score: Int32(clamping: Int64(r.score) + dynBoost),
+                                                kindAndFlags: r.kindAndFlags))
+            }
+        }
         if let userHistory {
             // Boost freshly learned words (+1.2 log-prob) so user's names/slang can win swipes
             // even while their AOSP frequency counter is still low.

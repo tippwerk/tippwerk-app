@@ -603,11 +603,13 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
         }
         if !hasAppeared {
             hasAppeared = true
-            // Keyboard is now visible: spin up LM and cached emoji shortcuts without slowing
-            // down the slide-in animation. CoreML neural swipe loads lazily on first swipe glide
-            // so tap-only sessions save ~12 MB RAM and ~60 ms init!
+            // Keyboard is now visible: spin up LM, emoji shortcuts, and neural swipe off the main
+            // thread without slowing down the slide-in animation so even swipe #1 is instant.
             updateLanguageModel()
             updateEmojiShortcuts()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.loadNeuralSwipeIfNeeded()
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, self.view.window != nil else { return }
@@ -1776,25 +1778,57 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     /// Reference to the loaded neural swipe decoder for lock-free off-engine trie prewarming.
     private var neuralSwipeDecoder: NeuralSwipeDecoder?
 
-    /// Loads the bundled CoreML neural swipe encoder once on a P-core (.userInitiated) lazily when
-    /// the user actually begins a swipe glide (saving ~12 MB Jetsam RAM and ~60 ms init on tap-only
-    /// sessions while finishing during the ~300–600 ms swipe glide!).
+    /// Loads the bundled CoreML neural swipe encoder once on a P-core (.userInitiated) and
+    /// immediately pre-maps the active `.ktrie` disk caches on the same background thread so
+    /// the very first swipe has zero cold-start stall.
     private func loadNeuralSwipeIfNeeded() {
         guard gestureTypingSetting, !neuralSwipeLoaded,
               let url = Bundle.main.url(forResource: "TippwerkSwipe", withExtension: "mlmodelc")
                 ?? Bundle.main.url(forResource: "TippwerkSwipe", withExtension: "mlpackage") else { return }
         neuralSwipeLoaded = true
+        let kb = logic.keyboard
+        let lang = language
+        let primaryPath = dictionaries[lang]?.filePath
+            ?? ImportedFiles.existing(.dictionary, language: lang.rawValue)?.path
+            ?? Bundle.main.path(forResource: "main_\(lang.rawValue)", ofType: "dict")
+        let extraURL: URL? = (lang == .de)
+            ? Bundle.main.url(forResource: "de_modern_swipe", withExtension: "txt")
+            : nil
+        let bilingual = KeyboardSettings.bool(.gestureMultilingual, default: true)
+        let bucket = KeyboardSettings.multilingualBucket
+        let secondarySpecs: [(path: String, locale: String)] = (bilingual && bucket.contains(lang.rawValue))
+            ? enabledLanguages.filter { $0 != lang && bucket.contains($0.rawValue) }.compactMap { sec in
+                guard let p = dictionaries[sec]?.filePath
+                    ?? ImportedFiles.existing(.dictionary, language: sec.rawValue)?.path
+                    ?? Bundle.main.path(forResource: "main_\(sec.rawValue)", ofType: "dict") else { return nil }
+                return (p, sec.locale)
+            }
+            : []
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let start = Date()
-            let decoder = NeuralSwipeDecoder(modelURL: url, computeUnits: .cpuOnly)
+            guard let decoder = NeuralSwipeDecoder(modelURL: url, computeUnits: .cpuOnly) else { return }
+            // Map/build the primary & secondary `.ktrie` right here before handing off to `engine`,
+            // eliminating the extra main-thread hop and making swipe #1 instant.
+            if let kb {
+                if let primaryPath {
+                    decoder.prewarmFile(path: primaryPath, locale: lang.locale, keyboard: kb,
+                                        extraWordsURL: extraURL)
+                }
+                for sec in secondarySpecs {
+                    decoder.prewarmFile(path: sec.path, locale: sec.locale, keyboard: kb,
+                                        minProb: 45, maxWords: 35_000)
+                }
+            }
             DispatchQueue.main.async {
-                guard let self, let decoder else { return }
+                guard let self else { return }
                 self.neuralSwipeDecoder = decoder
                 self.engine.async { [suggester = self.suggester] in suggester.neuralSwipe = decoder }
                 let ms = Int(Date().timeIntervalSince(start) * 1000), mb = Self.footprintMB()
-                log.info("Neural swipe loaded in \(ms) ms, footprint \(mb) MB")
+                log.info("Neural swipe loaded & prewarmed in \(ms) ms, footprint \(mb) MB")
                 self.recordMemory("Neural swipe loaded")
-                self.scheduleGesturePrewarm()
+                if kb == nil || self.logic.keyboard !== kb {
+                    self.scheduleGesturePrewarm()
+                }
             }
         }
     }

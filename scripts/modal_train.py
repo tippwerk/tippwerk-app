@@ -52,11 +52,15 @@ import modal
 HERE = Path(__file__).resolve().parent
 VOL = "/vol"
 # Dialogue sources (train_tippwerk_lm.DIALOG_SOURCES) and their prepare parts.
-DIALOG_PARTS = {"de": [("subs", 4), ("tatoeba", 1)]}
+DIALOG_PARTS = {
+    "de": [("subs", 4), ("tatoeba", 1)],
+    "en": [("subs", 4), ("tatoeba", 1)],
+}
 VOCAB = {"smoke": 8192, "small": 32768, "base": 32768, "large": 32768}
 
+_vol_name = os.environ.get("TIPPWERK_MODAL_VOLUME", "tippwerk-lm")
 app = modal.App("tippwerk-lm")
-vol = modal.Volume.from_name("tippwerk-lm", create_if_missing=True)
+vol = modal.Volume.from_name(_vol_name, create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")

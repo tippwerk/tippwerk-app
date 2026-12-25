@@ -109,8 +109,19 @@ struct KeyboardSettings {
         defaults.object(forKey: key.rawValue) as? Bool ?? value
     }
 
+    private static let migratedAutoCorrectNormalKey = "migratedAutoCorrectNormalV1"
+
+    /// One-time migration: existing installs that stored "modest" (or nothing) as the old default
+    /// move to "normal" once, while preserving any choice the user makes afterwards.
+    static func migrateAutoCorrectStrengthIfNeeded() {
+        guard !defaults.bool(forKey: migratedAutoCorrectNormalKey) else { return }
+        defaults.set("normal", forKey: Key.autoCorrectStrength.rawValue)
+        defaults.set(true, forKey: migratedAutoCorrectNormalKey)
+    }
+
     /// "modest" / "normal" / "aggressive" (legacy "veryAggressive" maps to "aggressive")
     static var autoCorrectStrength: String {
+        migrateAutoCorrectStrengthIfNeeded()
         switch defaults.string(forKey: Key.autoCorrectStrength.rawValue) {
         case "modest": return "modest"
         case "aggressive", "veryAggressive": return "aggressive"
