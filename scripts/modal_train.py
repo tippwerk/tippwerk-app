@@ -70,6 +70,12 @@ image = (
     .add_local_file(HERE / "typo_noise.py", "/root/typo_noise.py")
 )
 
+vllm_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("vllm", "datasets", "huggingface_hub", "hf_transfer")
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+)
+
 _hf_secret = os.environ.get("TIPPWERK_HF_SECRET", "huggingface")  # "" disables
 SECRETS = [modal.Secret.from_name(_hf_secret)] if _hf_secret else []
 
@@ -165,6 +171,183 @@ def export_job(argv: list[str]) -> None:
         _run(argv + ["--stage", "export", "--quant", q])
 
 
+@app.function(image=vllm_image, volumes={VOL: vol}, gpu="H100", cpu=8, memory=32768,
+              timeout=3 * 3600, secrets=SECRETS)
+def synth_chat_job(
+    lang: str,
+    out_path: str,
+    count: int = 35_000,
+    model_id: str = "Qwen/Qwen2.5-14B-Instruct",
+    seed: int = 42,
+) -> dict:
+    """Generates grounded, authentic everyday messenger dialogues using an Apache-2.0 LLM + CC-BY-4.0 SODA seeds."""
+    import random
+    import re
+    import time
+    from datasets import load_dataset
+    from vllm import LLM, SamplingParams
+
+    vol.reload()
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    existing = 0
+    if dest.exists():
+        raw_text = dest.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw_text:
+            existing = len([b for b in raw_text.split("\n\n") if b.strip()])
+    print(f"[synth-chat] {dest}: {existing:,}/{count:,} existing dialogues", flush=True)
+    if existing >= count:
+        return {"dialogues": existing, "path": out_path}
+
+    # Stream diverse everyday social situations from allenai/soda (CC-BY 4.0).
+    t0 = time.time()
+    need = count - existing
+    ds = load_dataset("allenai/soda", split="train", streaming=True).shuffle(seed=seed, buffer_size=10_000)
+    seeds: list[str] = []
+    seen_nar: set[int] = set()
+    skipped = 0
+    for row in ds:
+        nar = (row.get("narrative") or "").strip()
+        if not nar or len(nar) < 15:
+            continue
+        h = hash(nar.lower())
+        if h in seen_nar:
+            continue
+        seen_nar.add(h)
+        if skipped < existing:
+            skipped += 1
+            continue
+        seeds.append(nar)
+        if len(seeds) >= need:
+            break
+    print(f"[synth-chat] Collected {len(seeds):,} SODA seed situations in {time.time() - t0:.1f}s", flush=True)
+
+    if lang == "de":
+        sys_prompt = (
+            "Du schreibst absolut realistische, moderne deutsche Handy-Chats (wie auf WhatsApp oder Signal). "
+            "Regeln:\n"
+            "- Schreibe 8 bis 14 sehr natürliche, kurze Chat-Nachrichten (je 2 bis 16 Wörter), passend zur vorgegebenen Alltagssituation.\n"
+            "- Übertrage die Situation frei und natürlich in den deutschen Alltag (keine steife Übersetzung, keine amerikanischen Namen oder Floskeln).\n"
+            "- Jede Nachricht steht in genau einer eigenen Zeile.\n"
+            "- KEINE Namen, KEINE Sprecher-Labels (kein 'A:', 'B:', 'Anna:'), KEINE Zeitstempel, KEINE Anführungszeichen, KEINE Aufzählungszeichen.\n"
+            "- Authentisches Alltagsdeutsch mit guter Rechtschreibung und Groß-/Kleinschreibung, aber lockerer Sprache (z.B. 'hab', 'grad', 'echt', 'passt', 'kein Stress', 'bin gleich da', gelegentlich natürliches Denglisch).\n"
+            "- Maximal 1 bis 2 passende Emojis im ganzen Chat (oder gar keins), nicht übertreiben.\n"
+            "- Gib NUR die Chat-Zeilen aus, ohne Einleitung oder Kommentar."
+        )
+        styles = [
+            "Stil: Enge Freunde, lockeres Du, schnelle kurze Nachrichten.",
+            "Stil: Partner oder Familie, vertrautes Du, alltagsnah und direkt.",
+            "Stil: Gute Bekannte oder WG/Nachbarn, freundliches Du.",
+            "Stil: Kollegen im Job, lockeres Du, kurz und pragmatisch.",
+            "Stil: Höfliches Sie (z.B. Termin, Handwerker, Kollege), trotzdem kurz wie im Messenger.",
+        ]
+    else:
+        sys_prompt = (
+            "You write completely realistic, modern everyday smartphone text chats (like iMessage or WhatsApp). "
+            "Rules:\n"
+            "- Write 8 to 14 natural, short chat messages (2 to 16 words each) inspired by the given everyday situation.\n"
+            "- Put each message on its own line.\n"
+            "- NO names, NO speaker labels (no 'A:', 'B:', 'Alex:'), NO timestamps, NO quotation marks, NO bullet points.\n"
+            "- Natural casual texting tone with clean spelling, contractions, and everyday phrasing.\n"
+            "- Use at most 1 to 2 fitting emojis in the whole chat (or none).\n"
+            "- Output ONLY the chat lines, with no intro or commentary."
+        )
+        styles = [
+            "Style: Close friends, casual and quick texts.",
+            "Style: Partner or family, warm and direct everyday messages.",
+            "Style: Roommates or acquaintances, friendly casual tone.",
+            "Style: Coworkers, brief and pragmatic chat.",
+            "Style: Polite everyday coordination, still concise like texting.",
+        ]
+
+    llm = LLM(
+        model=model_id,
+        dtype="bfloat16",
+        max_model_len=1024,
+        gpu_memory_utilization=0.90,
+        enable_prefix_caching=True,
+    )
+    tok = llm.get_tokenizer()
+    params = SamplingParams(temperature=0.88, top_p=0.92, max_tokens=320, repetition_penalty=1.05)
+
+    speaker_re = re.compile(r"^(?:[A-Za-zÄÖÜäöüß0-9_.-]{1,18}\s*:\s*|[-•*]\s+|\d+\.\s+)")
+    meta_re = re.compile(r"^(?:hier ist|natürlich|gerne|sicher|chat:|dialog:|here is|sure[,!]|certainly)", re.I)
+
+    def clean_dialogue(text: str) -> str | None:
+        lines: list[str] = []
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            s = speaker_re.sub("", s).strip()
+            s = s.strip('"„“”»«\'')
+            if not s or len(s) < 2 or len(s) > 200:
+                continue
+            if meta_re.search(s) or "```" in s:
+                continue
+            if not any(c.isalpha() for c in s):
+                continue
+            lines.append(s)
+        if len(lines) < 4:
+            return None
+        return "\n".join(lines[:18])
+
+    rng = random.Random(seed + existing)
+    chunk_size = 4000
+    written = existing
+    total_lines = 0
+    shown_samples = False
+    t_gen = time.time()
+
+    for start in range(0, len(seeds), chunk_size):
+        batch_seeds = seeds[start:start + chunk_size]
+        prompts = []
+        for i, nar in enumerate(batch_seeds):
+            style = styles[(existing + start + i) % len(styles)]
+            user_msg = (
+                f"Situation: {nar}\n{style}"
+                if lang == "de"
+                else f"Situation: {nar}\n{style}"
+            )
+            msgs = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+            ]
+            prompts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+
+        outputs = llm.generate(prompts, params, use_tqdm=False)
+        cleaned: list[str] = []
+        for out in outputs:
+            c = clean_dialogue(out.outputs[0].text)
+            if c:
+                cleaned.append(c)
+                total_lines += c.count("\n") + 1
+
+        if cleaned:
+            mode = "a" if dest.exists() and dest.stat().st_size > 0 else "w"
+            with dest.open(mode, encoding="utf-8") as f:
+                if mode == "a":
+                    f.write("\n\n")
+                f.write("\n\n".join(cleaned))
+            vol.commit()
+            written += len(cleaned)
+
+        if not shown_samples and cleaned:
+            shown_samples = True
+            print("[synth-chat] === SAMPLE GENERATED DIALOGUES ===", flush=True)
+            for s in rng.sample(cleaned, min(4, len(cleaned))):
+                print("---\n" + s, flush=True)
+            print("[synth-chat] === END SAMPLES ===", flush=True)
+
+        elapsed = time.time() - t_gen
+        rate = (written - existing) / max(1e-6, elapsed)
+        print(f"[synth-chat] {written:,}/{count:,} dialogues ({total_lines:,} new msgs, "
+              f"{rate:.1f} dlg/s, {elapsed / 60:.1f} min)", flush=True)
+
+    return {"dialogues": written, "new_messages": total_lines, "path": out_path}
+
+
 @app.function(image=image, volumes={VOL: vol}, timeout=600)
 def reset_dir(path: str) -> None:
     import shutil
@@ -177,7 +360,7 @@ def reset_dir(path: str) -> None:
 
 @app.local_entrypoint()
 def main(
-    stage: str = "all",            # data | bench | train | typo-data | finetune | status | export | download | all
+    stage: str = "all",            # data | bench | train | typo-data | dialog-data | chat-data | synth-chat | finetune | status | export | download | all
     lang: str = "de",
     preset: str = "base",
     tokens: int = 6_000_000_000,   # training tokens for this run
@@ -190,6 +373,7 @@ def main(
     extra: str = "",               # extra args passed through to train_tippwerk_lm.py
     wait: bool = False,            # train/finetune: block until done and download (default: spawn and return)
     typo_tokens: int = 150_000_000,
+    synth_count: int = 35_000,     # synth-chat / chat-data: number of grounded everyday dialogues to generate
     mix: str = "typo=0.4,web_chat=0.25,web=0.2,opus=0.1,wiki=0.05",
     init_from: str = "",           # finetune: checkpoint to start from (default: the <lang>-<preset> run)
     typo_key: str = "typo",        # typo-data: typo (letters), typomix (+ key mixes) typopart (+ words cut while typing) or typoreal (+ real-word slips)
@@ -242,6 +426,29 @@ def main(
         for _ in prepare_job.map(jobs, order_outputs=False):
             pass
         print(f"[dialog] done: {data}/shards/{{subs,tatoeba}}.p*.bin")
+
+    if stage in ("synth-chat", "chat-data"):
+        synth_txt = f"{data}/synth_chat_{lang}.txt"
+        # Kick off wildchat CPU sharding concurrently with GPU synthetic chat generation when running chat-data.
+        wc_calls = []
+        if stage == "chat-data":
+            print(f"[chat-data] spawning wildchat (ODC-BY, 4 CPU parts) + synth_chat ({synth_count:,} dialogues on {gpu})")
+            wc_base = common + ["--out-dir", data, "--tokens", str(typo_tokens), "--mix", "wildchat=1",
+                                "--source", "wildchat", "--n-parts", "4"]
+            wc_calls = [prepare_job.spawn(wc_base + ["--part", str(i)]) for i in range(4)]
+
+        synth_res = synth_chat_job.with_options(gpu=gpu).remote(lang=lang, out_path=synth_txt, count=synth_count)
+        print(f"[synth-chat] finished: {synth_res}")
+
+        # Tokenize synth_chat text file into shard(s).
+        sc_args = common + ["--out-dir", data, "--tokens", str(typo_tokens), "--mix", "synth_chat=1",
+                            "--source", "synth_chat", "--n-parts", "1", "--part", "0",
+                            "--local-text", synth_txt]
+        prepare_job.remote(sc_args)
+
+        for c in wc_calls:
+            c.get()
+        print(f"[chat-data] done: {data}/shards/{{wildchat,synth_chat}}.p*.bin")
 
     if stage == "finetune":
         base_ckpt = init_from or f"{VOL}/runs/{lang}-{preset}/checkpoint_latest.pt"

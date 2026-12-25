@@ -206,8 +206,10 @@ TYPOPART_SOURCE = DatasetSource("typopart", "derived", None, 0.0, 0.0, kind="typ
 TYPOREAL_SOURCE = DatasetSource("typoreal", "derived", None, 0.0, 0.0, kind="typo", max_epochs=3.0)
 # Short conversational lines, only used by fine-tunes that name them in --mix (each line or a few
 # consecutive lines is a document, so the model also learns how messages start):
-#   subs     OPUS OpenSubtitles v2018 monolingual (film/TV dialogue; licence: opensubtitles.org terms)
-#   tatoeba  Tatoeba sentences (CC-BY 2.0 FR): short everyday sentences
+#   subs        OPUS OpenSubtitles v2018 monolingual (legacy; NOT used in shipped open builds)
+#   tatoeba     Tatoeba sentences (CC-BY 2.0 FR): short everyday sentences
+#   wildchat    allenai/WildChat-1M (ODC-BY): authentic human user turns only (non-toxic, short)
+#   synth_chat  Local synthetic everyday messenger dialogues (Apache 2.0 + CC-BY 4.0 SODA seeds)
 DIALOG_SOURCES: Dict[str, List[DatasetSource]] = {
     "de": [
         DatasetSource("subs", "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/de.txt.gz", None,
@@ -216,6 +218,12 @@ DIALOG_SOURCES: Dict[str, List[DatasetSource]] = {
         DatasetSource("tatoeba", "https://downloads.tatoeba.org/exports/per_language/deu/deu_sentences.tsv.bz2",
                       None, 0.0, 0.0, kind="lines", lang_key="tsv3", max_epochs=4.0, val_per_mille=10,
                       eval_source=True, min_chars=2),
+        DatasetSource("wildchat", "allenai/WildChat-1M", None, 0.0, 0.0, kind="wildchat",
+                      lang_key="German", max_epochs=4.0, parallel=4, val_per_mille=20,
+                      eval_source=True, min_chars=6),
+        DatasetSource("synth_chat", "local", None, 0.0, 0.0, kind="local",
+                      max_epochs=4.0, parallel=1, val_per_mille=20,
+                      eval_source=True, min_chars=6),
     ],
     "en": [
         DatasetSource("subs", "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/en.txt.gz", None,
@@ -224,6 +232,12 @@ DIALOG_SOURCES: Dict[str, List[DatasetSource]] = {
         DatasetSource("tatoeba", "https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2",
                       None, 0.0, 0.0, kind="lines", lang_key="tsv3", max_epochs=4.0, val_per_mille=10,
                       eval_source=True, min_chars=2),
+        DatasetSource("wildchat", "allenai/WildChat-1M", None, 0.0, 0.0, kind="wildchat",
+                      lang_key="English", max_epochs=4.0, parallel=4, val_per_mille=20,
+                      eval_source=True, min_chars=6),
+        DatasetSource("synth_chat", "local", None, 0.0, 0.0, kind="local",
+                      max_epochs=4.0, parallel=1, val_per_mille=20,
+                      eval_source=True, min_chars=6),
     ],
 }
 TYPO_KEYS = ("typo", "typomix", "typopart", "typoreal")
@@ -395,6 +409,40 @@ def _iter_lines(src: DatasetSource, part: int, n_parts: int) -> Iterator[str]:
             yield d
 
 
+_WILDCHAT_SKIP = re.compile(
+    r"```|<html|<div|def |function |SELECT |INSERT |"
+    r"^(?:write a|translate |summarize |act as |as an ai|schreibe (?:mir )?eine?[nm]? |"
+    r"übersetze |fasse .* zusammen|erstelle eine?[nm]? |erkläre .* ausführlich)",
+    re.I,
+)
+
+
+def _extract_wildchat(row: dict, lang_key: Optional[str]) -> Optional[str]:
+    """Extracts short, non-toxic human user turns from allenai/WildChat-1M (ODC-BY)."""
+    if row.get("toxic"):
+        return None
+    if lang_key and row.get("language") != lang_key:
+        return None
+    conv = row.get("conversation")
+    if not isinstance(conv, list):
+        return None
+    turns: List[str] = []
+    for t in conv:
+        if not isinstance(t, dict) or t.get("role") != "user":
+            continue
+        msg = (t.get("content") or "").strip()
+        if not (6 <= len(msg) <= 280):
+            continue
+        if "\n\n" in msg or _WILDCHAT_SKIP.search(msg):
+            continue
+        if "{" in msg and "}" in msg:
+            continue
+        turns.append(msg.replace("\n", " ").strip())
+        if len(turns) >= 6:
+            break
+    return "\n".join(turns) if turns else None
+
+
 def iter_source(
     src: DatasetSource,
     lang: str,
@@ -458,6 +506,8 @@ def iter_source(
                     raw = tr.get(src.lang_key) if isinstance(tr, dict) else None
                 elif src.kind == "oasst":
                     raw = row.get("text") if (row.get("lang") == src.lang_key and not row.get("deleted", False)) else None
+                elif src.kind == "wildchat":
+                    raw = _extract_wildchat(row, src.lang_key)
                 else:
                     raw = None
                 c = accept(raw)
