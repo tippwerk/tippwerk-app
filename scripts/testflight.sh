@@ -45,7 +45,11 @@ APP_PROFILE="${APP_PROVISIONING_PROFILE:-$NAME AppStore}"
 EXT_PROFILE="${EXT_PROVISIONING_PROFILE:-$NAME Keyboard AppStore}"
 
 SIGNING_PLIST="  <key>signingStyle</key><string>automatic</string>"
-if [[ ${#AUTH_ARGS[@]} -gt 0 ]] && grep -q "<string>$APP_PROFILE</string>" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision 2>/dev/null; then
+PROFILE_FILES=(
+  "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision(N)
+  "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision(N)
+)
+if [[ ${#AUTH_ARGS[@]} -gt 0 && ${#PROFILE_FILES[@]} -gt 0 ]] && grep -q "<string>$APP_PROFILE</string>" "${PROFILE_FILES[@]}" 2>/dev/null; then
   SIGNING_PLIST="  <key>signingStyle</key><string>manual</string>
   <key>signingCertificate</key><string>Apple Distribution</string>
   <key>provisioningProfiles</key><dict>
